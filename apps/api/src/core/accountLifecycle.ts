@@ -24,6 +24,49 @@ export function withUserLifecycleLock<T>(
 
 export const erasedUsersKey = "og:erased-users";
 
+/**
+ * An abandoned registration must not lock the member out of entry, payments
+ * and sign-in forever. The Redis lock already excludes a live holder, so this
+ * only has to outlast a write whose outcome was unknown.
+ */
+export const ACCOUNT_OPERATION_STALE_MS = 5 * 60_000;
+
+/** Matches accounts without a registered mutation that could still write. */
+export const noActiveAccountOperation = () => ({
+  $or: [
+    { lifecycleOperation: { $exists: false } },
+    {
+      lifecycleOperationAt: {
+        $lt: new Date(Date.now() - ACCOUNT_OPERATION_STALE_MS),
+      },
+    },
+  ],
+});
+
+/**
+ * Drops registrations left by a previous process. Call at startup, before any
+ * work is accepted: a deployment runs one API process, so none can be live.
+ */
+export async function clearAbandonedAccountOperations(
+  database: Db = db,
+): Promise<void> {
+  await userCollection(database).updateMany(
+    {
+      $or: [
+        { lifecycleOperation: { $exists: true } },
+        { lifecycleEventWrites: { $exists: true } },
+      ],
+    },
+    {
+      $unset: {
+        lifecycleOperation: "",
+        lifecycleOperationAt: "",
+        lifecycleEventWrites: "",
+      },
+    },
+  );
+}
+
 interface AccountMutation {
   database: Db;
   user: UserDocument;
@@ -73,7 +116,8 @@ export async function withAccountEventWrite<T>(
 /**
  * Register the mutation on the same document erasure must claim. Keep the
  * registration until all awaited writes settle, including external writes
- * and audits. Redis lease expiry alone cannot release this registration.
+ * and audits. Redis lease expiry alone cannot release this registration; an
+ * abandoned one goes stale after ACCOUNT_OPERATION_STALE_MS or at startup.
  */
 export async function withAccountMutation<T>(
   id: string | ObjectId,
@@ -97,9 +141,9 @@ export async function withAccountMutation<T>(
       {
         _id: targetId,
         erasureRequestId: { $exists: false },
-        lifecycleOperation: { $exists: false },
+        ...noActiveAccountOperation(),
       },
-      { $set: { lifecycleOperation: token } },
+      { $set: { lifecycleOperation: token, lifecycleOperationAt: new Date() } },
     );
     if (!user) {
       const current = await users.findOne(
@@ -124,7 +168,7 @@ export async function withAccountMutation<T>(
       if (!retainRegistration) {
         await users.updateOne(
           { _id: targetId, lifecycleOperation: token },
-          { $unset: { lifecycleOperation: "" } },
+          { $unset: { lifecycleOperation: "", lifecycleOperationAt: "" } },
         );
       }
     }

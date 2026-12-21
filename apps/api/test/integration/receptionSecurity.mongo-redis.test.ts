@@ -487,6 +487,28 @@ test(
           );
         },
       );
+
+      await t.test(
+        "an exit proceeds anonymously while the account lock is held",
+        async () => {
+          const id = await target();
+          const inside = `og:inside:${gymId}`;
+          await redis.hSet(inside, id, String(Date.now()));
+          const since = new Date();
+          await withGateUserLifecycleLock(id, async () => {
+            const result = await open(id, { direction: "out" });
+            assert.equal(result.status, 200);
+          });
+          assert.equal(await redis.hExists(inside, id), 0);
+          const row = await db
+            .collection("entry_events")
+            .findOne({ direction: "out", allowed: true, at: { $gte: since } });
+          assert.ok(row);
+          assert.equal(row.userId, null);
+          assert.equal(row.memberName, null);
+          assert.equal(row.staffReason, null);
+        },
+      );
     } finally {
       socket?.terminate();
       if (server.listening)

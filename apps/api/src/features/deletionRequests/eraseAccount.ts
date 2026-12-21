@@ -1,5 +1,8 @@
 import type { ObjectId } from "mongodb";
-import { erasedUsersKey } from "../../core/accountLifecycle.js";
+import {
+  erasedUsersKey,
+  noActiveAccountOperation,
+} from "../../core/accountLifecycle.js";
 import {
   clearEmailVerification,
   revokeUserSessions,
@@ -81,6 +84,7 @@ export async function eraseAccount(
               _id: targetId,
               $and: [
                 memberRole,
+                noActiveAccountOperation(),
                 {
                   $or: [
                     { erasureRequestId: { $exists: false } },
@@ -88,7 +92,6 @@ export async function eraseAccount(
                   ],
                 },
               ],
-              lifecycleOperation: { $exists: false },
               "lifecycleEventWrites.0": { $exists: false },
             },
             { $set: { erasureRequestId: requestId } },

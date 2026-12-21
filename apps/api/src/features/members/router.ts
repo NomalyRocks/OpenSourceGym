@@ -344,7 +344,7 @@ async function changeUserRole(
       const previous = await userCollection().findOneAndUpdate(
         {
           _id: targetId,
-          role: current.role ?? { $exists: false },
+          role: current.role ?? { $not: { $type: "string" } },
           erasureRequestId: { $exists: false },
         },
         keepScope

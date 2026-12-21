@@ -6,6 +6,7 @@ import type {
   ReadinessResponse,
 } from "@opengym/shared";
 import { env } from "./core/env.js";
+import { clearAbandonedAccountOperations } from "./core/accountLifecycle.js";
 import { connectRedis, redis } from "./core/redis.js";
 import { db, mongoClient } from "./core/db.js";
 import { auth } from "./auth/auth.js";
@@ -197,6 +198,7 @@ let freezeReaper: FreezeReaper | null = null;
 async function main() {
   assertProductionProfilePhotoConfig();
   await mongoClient.connect();
+  await clearAbandonedAccountOperations();
   await backfillLegacyUserPhones();
   await renameLegacyConsentFields();
   await ensureIndexes();

@@ -10,6 +10,11 @@ const transport = env.smtp.host
         env.nodeEnv === "production" &&
         env.smtp.port !== 465 &&
         !env.smtp.allowInsecure,
+      // Reminders are sent while the member's account lock is held, so an
+      // unresponsive mail server must fail quickly.
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 30_000,
       auth:
         env.smtp.user && env.smtp.pass
           ? { user: env.smtp.user, pass: env.smtp.pass }

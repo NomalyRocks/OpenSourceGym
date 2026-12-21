@@ -50,8 +50,9 @@ export interface UserDocument {
   sessionsValidAfter?: Date;
   sessionsValidAfterSessionId?: string;
   twoFactorEnabled?: boolean;
-  /** A non-expiring write registration and the durable account erasure claim. */
+  /** Write registrations and the durable account erasure claim (accountLifecycle.ts). */
   lifecycleOperation?: string;
+  lifecycleOperationAt?: Date;
   lifecycleEventWrites?: string[];
   erasureRequestId?: ObjectId;
   profilePhotoKey?: string;

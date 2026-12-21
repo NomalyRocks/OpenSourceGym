@@ -1715,6 +1715,75 @@ test(
       );
 
       await t.test(
+        "a photo upload that never produced an object stops blocking erasure",
+        async () => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          const intents = db.collection<{
+            _id: string;
+            userId: string;
+            confirmed: boolean;
+            createdAt: Date;
+          }>("profile_photo_uploads");
+          const key = `profile-photos/${member.id}/lost.jpg`;
+          await intents.insertOne({
+            _id: key,
+            userId: member.id,
+            confirmed: false,
+            createdAt: new Date(),
+          });
+          assert.equal(
+            (await approve(id)).body.code,
+            "DELETION_CLEANUP_FAILED",
+          );
+          await intents.updateOne(
+            { _id: key },
+            { $set: { createdAt: new Date(Date.now() - 2 * 60 * 60_000) } },
+          );
+          assert.equal((await approve(id)).status, 200);
+          assert.equal(await intents.countDocuments({ userId: member.id }), 0);
+        },
+      );
+
+      await t.test(
+        "an abandoned write registration does not lock the account forever",
+        async () => {
+          const lifecycle = await import("../../src/core/accountLifecycle.js");
+          const member = await createUser();
+          const abandon = (at: Date) =>
+            users.updateOne(
+              { _id: member.oid },
+              {
+                $set: {
+                  lifecycleOperation: "abandoned",
+                  lifecycleOperationAt: at,
+                },
+              },
+            );
+          const mutate = () =>
+            lifecycle.withAccountMutation(member.id, async () => "done");
+
+          await abandon(new Date());
+          await assert.rejects(mutate(), {
+            name: "SubscriptionLockTimeoutError",
+          });
+          await abandon(
+            new Date(Date.now() - lifecycle.ACCOUNT_OPERATION_STALE_MS - 1000),
+          );
+          assert.equal(await mutate(), "done");
+          assert.equal(
+            (await users.findOne({ _id: member.oid }))?.lifecycleOperation,
+            undefined,
+          );
+
+          // A restart releases a recent registration at once.
+          await abandon(new Date());
+          await lifecycle.clearAbandonedAccountOperations();
+          assert.equal(await mutate(), "done");
+        },
+      );
+
+      await t.test(
         "scrubbing spans batches while retaining unrelated event order",
         async () => {
           const member = await createUser();

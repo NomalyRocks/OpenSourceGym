@@ -50,10 +50,16 @@ interface R2Config {
 let r2Client: S3Client | null = null;
 let r2UploadClient: S3Client | null = null;
 
+/** A PUT that has not produced an object by now never will. */
+const UPLOAD_INTENT_STALE_MS = 60 * 60_000;
+
 function profilePhotoUploadIntents() {
-  return db.collection<{ _id: string; userId: string; confirmed: boolean }>(
-    "profile_photo_uploads",
-  );
+  return db.collection<{
+    _id: string;
+    userId: string;
+    confirmed: boolean;
+    createdAt: Date;
+  }>("profile_photo_uploads");
 }
 
 function getR2Config(): R2Config {
@@ -277,7 +283,12 @@ export async function storeUserProfilePhoto(
       const updatedAt = new Date();
       await assertOwned();
       const intents = profilePhotoUploadIntents();
-      await intents.insertOne({ _id: key, userId, confirmed: false });
+      await intents.insertOne({
+        _id: key,
+        userId,
+        confirmed: false,
+        createdAt: updatedAt,
+      });
       await putProfilePhotoObject(key, processed);
       await intents.updateOne({ _id: key }, { $set: { confirmed: true } });
 
@@ -364,6 +375,8 @@ export async function deleteUserProfilePhotoForAccountDeletion(
     );
     const intents = profilePhotoUploadIntents();
     const outstanding = await intents.find({ userId }).toArray();
+    // Judged before listing, so an object landing meanwhile is still listed.
+    const staleBefore = Date.now() - UPLOAD_INTENT_STALE_MS;
     if (
       !outstanding.length &&
       !user?.profilePhotoKey &&
@@ -403,7 +416,11 @@ export async function deleteUserProfilePhotoForAccountDeletion(
     let unresolved = false;
     for (const intent of outstanding) {
       if (!intent.confirmed && !keys.has(intent._id)) {
-        unresolved = true;
+        if (intent.createdAt.getTime() < staleBefore) {
+          await intents.deleteOne({ _id: intent._id });
+        } else {
+          unresolved = true;
+        }
         continue;
       }
       await intents.updateOne(

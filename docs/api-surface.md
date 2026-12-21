@@ -650,7 +650,7 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/deletionRequests/router.ts`
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId for deletion request.
-- Approval starts or resumes erasure. A durable account claim closes writes and role changes. The request stays pending with `erasureStartedAt` set until cleanup completes, including reconciliation of outstanding photo uploads. A write with an unknown outcome keeps its registration until the outcome can be established.
+- Approval starts or resumes erasure. A durable account claim closes writes and role changes. The request stays pending with `erasureStartedAt` set until cleanup completes, including reconciliation of outstanding photo uploads. A write with an unknown outcome keeps its registration for five minutes or until the API restarts. An unconfirmed photo upload with no stored object is dropped after one hour.
 - Cleanup removes session and OTP records, requester names, and private gate data. Payments retain financial totals and catalog labels. Member links and free text are cleared, and retained custom labels become “Custom subscription.”
 - Success: `200` JSON `{ ok: true }`.
 - Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `409 DELETION_MEMBER_ONLY "Only member accounts can be deleted."`; `503 SUBSCRIPTION_BUSY`; `503 DELETION_CLEANUP_FAILED "Profile photo could not be deleted from storage. Please try again."`; terminal errors.

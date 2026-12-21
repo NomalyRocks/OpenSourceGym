@@ -183,10 +183,12 @@ receptionRouter.post(
       await attempt();
       return;
     }
+    let started = false;
     try {
       const run = async (assertOwned: () => Promise<void>) => {
         assertLifecycleOwned = assertOwned;
         await assertOwned();
+        started = true;
         await attempt();
       };
       if (fields.direction === "in") {
@@ -206,6 +208,12 @@ receptionRouter.post(
       if (!(error instanceof SubscriptionLockTimeoutError)) throw error;
       assertLifecycleOwned = null;
       targetExists = false;
+      // An exit never waits for unrelated work on the account. Without the
+      // lock its records stay anonymous. Never repeat a passage that began.
+      if (fields.direction === "out" && !started) {
+        await attempt();
+        return;
+      }
       await refuse(
         503,
         "SUBSCRIPTION_BUSY",
