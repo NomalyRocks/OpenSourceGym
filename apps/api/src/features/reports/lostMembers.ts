@@ -107,7 +107,10 @@ export async function inactiveMembersPipeline(
     ...memberDetailsStages(gymId),
     {
       $match: {
-        "member.role": "member",
+        // Accounts from before roles existed have no `role`; the auth layer
+        // treats them as members. The account itself must still exist.
+        member: { $ne: null },
+        "member.role": { $in: ["member", null] },
         $or: [
           { lastEntryAt: null },
           { lastEntryAt: { $lt: new Date(now.getTime() - days * DAY_MS) } },

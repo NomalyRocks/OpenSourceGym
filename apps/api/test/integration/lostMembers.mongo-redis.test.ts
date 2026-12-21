@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
@@ -25,10 +25,10 @@ test(
   },
   async (t) => {
     const databaseName = `opengym_lost_${randomUUID().replaceAll("-", "")}`;
-    const isolatedRedisUrl = new URL(process.env.TEST_REDIS_URL!);
-    isolatedRedisUrl.pathname = "/0";
     process.env.MONGODB_URI = `${mongoUri!}/${databaseName}`;
-    process.env.REDIS_URL = isolatedRedisUrl.toString();
+    // Every logical Redis database is shared with sibling files that run in
+    // parallel, so this file never flushes: its accounts and ids are unique.
+    process.env.REDIS_URL = redisUri!;
     process.env.BETTER_AUTH_URL = "http://localhost:3000";
     process.env.BETTER_AUTH_SECRET =
       "lost-members-integration-test-secret-at-least-32-characters";
@@ -58,10 +58,8 @@ test(
     app.use("/api/admin/gyms/:gymId/reports", gymReportsRouter);
     const server = createServer(app);
     let base = "";
-    let counter = 0;
     async function actor(role: "owner" | "admin" | "staff", gymIds: string[]) {
-      counter++;
-      const email = `actor${counter}@example.com`;
+      const email = `${randomUUID()}@example.com`;
       const signup = await auth.api.signUpEmail({
         body: {
           email,
@@ -69,7 +67,7 @@ test(
           name: "Report Tester",
           firstName: "Report",
           lastName: "Tester",
-          phone: `530000000${counter}`,
+          phone: `534${randomInt(1_000_000, 10_000_000)}`,
           dataProcessingAccepted: true,
           privacyAccepted: true,
         },
@@ -95,7 +93,6 @@ test(
     try {
       await mongoClient.connect();
       await connectRedis();
-      await redis.flushDb();
       server.listen(0, "127.0.0.1");
       await once(server, "listening");
       base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/admin/gyms`;
@@ -390,6 +387,54 @@ test(
         },
       );
       await t.test(
+        "inactive: accounts without a role count as members in the list and the CSV; staff and deleted accounts do not",
+        async () => {
+          const before = (await lost.listInactiveMembers(inactiveParams, db))
+            .total;
+          const legacy = await member("Legacy");
+          const nullRole = await member("NullRole");
+          const colleague = await member("Colleague");
+          const deleted = await member("Deleted");
+          const users = db.collection("user");
+          await users.updateOne({ _id: legacy }, { $unset: { role: "" } });
+          await users.updateOne({ _id: nullRole }, { $set: { role: null } });
+          await users.updateOne(
+            { _id: colleague },
+            { $set: { role: "staff" } },
+          );
+          await users.deleteOne({ _id: deleted });
+          try {
+            const page = await lost.listInactiveMembers(inactiveParams, db);
+            const listed = page.items.map((row) => row.userId);
+            const response = await fetch(
+              `${base}${path("export?dataset=inactive&days=14")}`,
+              { headers: { cookie: owner } },
+            );
+            assert.equal(response.status, 200);
+            const csv = await response.text();
+            for (const [id, expected] of [
+              [legacy, true],
+              [nullRole, true],
+              [colleague, false],
+              [deleted, false],
+            ] as const) {
+              assert.equal(listed.includes(id.toHexString()), expected);
+              assert.equal(csv.includes(id.toHexString()), expected);
+            }
+            assert.equal(page.total, before + 2);
+          } finally {
+            const ids = [legacy, nullRole, colleague, deleted];
+            await users.deleteMany({ _id: { $in: ids } });
+            await db
+              .collection("subscriptions")
+              .deleteMany({ userId: { $in: ids } });
+            await db
+              .collection("audit_logs")
+              .deleteMany({ action: "data-exported", gymId: A });
+          }
+        },
+      );
+      await t.test(
         "gym scope is enforced and staff cannot export either dataset",
         async () => {
           for (const route of ["inactive-members", "lapsed-members"]) {
@@ -448,7 +493,6 @@ test(
       );
     } finally {
       await db.dropDatabase().catch(() => undefined);
-      await redis.flushDb().catch(() => undefined);
       server.close();
       await redis.quit().catch(() => undefined);
       await mongoClient.close();
