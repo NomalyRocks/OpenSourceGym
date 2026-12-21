@@ -159,17 +159,19 @@ async function authenticate(
   }
 }
 
-export function attachDeviceGateway(server: Server): void {
-  // Closes status records stuck at "online: true" after a server crash/restart
-  // so KPI-4 uptime is not incorrectly inflated
-  sweepStaleOnlineStatus();
-
-  // maxPayload: the device auth message is below 1 KB; prevent pre-auth memory
-  // consumption through large frames
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 });
-
+export function attachDeviceUpgrade(
+  server: Server,
+  wss: WebSocketServer,
+): void {
   server.on("upgrade", (req, socket, head) => {
-    const pathname = new URL(req.url ?? "", "http://localhost").pathname;
+    let pathname: string;
+    try {
+      pathname = new URL(req.url ?? "", "http://localhost").pathname;
+    } catch {
+      // Treat URL parser failures as unmatched paths without logging the target.
+      socket.destroy();
+      return;
+    }
     if (pathname !== GATEWAY_PATH) {
       socket.destroy();
       return;
@@ -178,6 +180,17 @@ export function attachDeviceGateway(server: Server): void {
       wss.emit("connection", ws, req);
     });
   });
+}
+
+export function attachDeviceGateway(server: Server): void {
+  // Closes status records stuck at "online: true" after a server crash/restart
+  // so KPI-4 uptime is not incorrectly inflated
+  sweepStaleOnlineStatus();
+
+  // maxPayload: the device auth message is below 1 KB; prevent pre-auth memory
+  // consumption through large frames
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 });
+  attachDeviceUpgrade(server, wss);
 
   const pingInterval = setInterval(() => {
     for (const [id, ws] of devices) {
