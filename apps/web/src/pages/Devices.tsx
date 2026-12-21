@@ -374,58 +374,60 @@ export function Devices() {
         </form>
       </div>
       <div className="panel">
-        <table>
-          <thead>
-            <tr>
-              <th>{t("Name")}</th>
-              <th>{t("Direction")}</th>
-              <th>{t("Status")}</th>
-              <th>{t("Last seen")}</th>
-              <th>{t("Added")}</th>
-              <th>{t("Uptime (24h)")}</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {devices.map((d) => (
-              <tr key={d.id}>
-                <td>{d.name}</td>
-                <td>{directionLabel(d.direction)}</td>
-                <td>
-                  {d.online ? (
-                    <span className="badge ok">{t("Online")}</span>
-                  ) : (
-                    <span className="badge danger">{t("Offline")}</span>
-                  )}
-                </td>
-                <td>{fmt(d.lastSeenAt)}</td>
-                <td>{fmt(d.createdAt)}</td>
-                <td>{d.uptime24h.toFixed(1)}%</td>
-                <td>
-                  <button
-                    type="button"
-                    className="ghost"
-                    onClick={() => void togglePreview(d)}
-                  >
-                    {previewId === d.id ? t("Hide QR") : t("Show QR")}
-                  </button>{" "}
-                  <button
-                    type="button"
-                    className="ghost"
-                    onClick={() => void remove(d)}
-                  >
-                    {t("Delete")}
-                  </button>
-                </td>
-              </tr>
-            ))}
-            {devices.length === 0 && !error && (
+        <div className="table-scroll">
+          <table>
+            <thead>
               <tr>
-                <td colSpan={7}>{t("No registered devices.")}</td>
+                <th>{t("Name")}</th>
+                <th>{t("Direction")}</th>
+                <th>{t("Status")}</th>
+                <th>{t("Last seen")}</th>
+                <th>{t("Added")}</th>
+                <th>{t("Uptime (24h)")}</th>
+                <th></th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {devices.map((d) => (
+                <tr key={d.id}>
+                  <td>{d.name}</td>
+                  <td>{directionLabel(d.direction)}</td>
+                  <td>
+                    {d.online ? (
+                      <span className="badge ok">{t("Online")}</span>
+                    ) : (
+                      <span className="badge danger">{t("Offline")}</span>
+                    )}
+                  </td>
+                  <td>{fmt(d.lastSeenAt)}</td>
+                  <td>{fmt(d.createdAt)}</td>
+                  <td>{d.uptime24h.toFixed(1)}%</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() => void togglePreview(d)}
+                    >
+                      {previewId === d.id ? t("Hide QR") : t("Show QR")}
+                    </button>{" "}
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() => void remove(d)}
+                    >
+                      {t("Delete")}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {devices.length === 0 && !error && (
+                <tr>
+                  <td colSpan={7}>{t("No registered devices.")}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

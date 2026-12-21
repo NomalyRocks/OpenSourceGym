@@ -75,45 +75,47 @@ export function ChainSummary() {
         </div>
       </div>
       <div className="panel">
-        <table>
-          <thead>
-            <tr>
-              <th>{t("Gym name")}</th>
-              <th>{t("Active members")}</th>
-              <th>{t("Frozen members")}</th>
-              <th>{t("Renewals due")}</th>
-              <th>{t("Inside now")}</th>
-              <th>{t("Entries")}</th>
-              <th>{t("Status")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {(data?.gyms ?? []).map((g) => (
-              <tr key={g.gymId}>
-                <td>
-                  <Link to={`/gyms/${g.gymId}/overview`}>{g.gymName}</Link>
-                </td>
-                <td>{num(g.activeMembers)}</td>
-                <td>{num(g.frozenMembers ?? 0)}</td>
-                <td>{num(g.renewalsDue)}</td>
-                <td>{num(g.inside)}</td>
-                <td>{num(g.entries.allowed)}</td>
-                <td>
-                  <span className={`badge ${g.active ? "ok" : "warn"}`}>
-                    {g.active ? t("Active") : t("Inactive")}
-                  </span>
-                </td>
-              </tr>
-            ))}
-            {data && data.gyms.length === 0 && (
+        <div className="table-scroll">
+          <table>
+            <thead>
               <tr>
-                <td colSpan={7}>
-                  {t("No gyms yet. Add the first one above.")}
-                </td>
+                <th>{t("Gym name")}</th>
+                <th>{t("Active members")}</th>
+                <th>{t("Frozen members")}</th>
+                <th>{t("Renewals due")}</th>
+                <th>{t("Inside now")}</th>
+                <th>{t("Entries")}</th>
+                <th>{t("Status")}</th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {(data?.gyms ?? []).map((g) => (
+                <tr key={g.gymId}>
+                  <td>
+                    <Link to={`/gyms/${g.gymId}/overview`}>{g.gymName}</Link>
+                  </td>
+                  <td>{num(g.activeMembers)}</td>
+                  <td>{num(g.frozenMembers ?? 0)}</td>
+                  <td>{num(g.renewalsDue)}</td>
+                  <td>{num(g.inside)}</td>
+                  <td>{num(g.entries.allowed)}</td>
+                  <td>
+                    <span className={`badge ${g.active ? "ok" : "warn"}`}>
+                      {g.active ? t("Active") : t("Inactive")}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+              {data && data.gyms.length === 0 && (
+                <tr>
+                  <td colSpan={7}>
+                    {t("No gyms yet. Add the first one above.")}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

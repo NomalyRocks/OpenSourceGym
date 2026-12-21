@@ -979,6 +979,20 @@ tr:hover td {
   width: 240px;
 }
 
+/* Tabs plus a fixed-width search box do not fit one line on a phone. */
+@media (max-width: 760px) {
+  .view-tabs {
+    flex-wrap: wrap;
+  }
+  .view-tabs .search-box {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+  .view-tabs .search-box input {
+    width: 100%;
+  }
+}
+
 .chips {
   display: flex;
   flex-wrap: wrap;
