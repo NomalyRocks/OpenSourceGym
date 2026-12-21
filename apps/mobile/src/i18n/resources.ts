@@ -1,4 +1,6 @@
 const tr = {
+  "This subscription period is being cancelled.":
+    "Bu üyelik dönemi iptal ediliyor.",
   "Switch language to Turkish": "Dili Türkçe yap",
   "Switch language to English": "Dili İngilizce yap",
   "Hide password": "Şifreyi gizle",

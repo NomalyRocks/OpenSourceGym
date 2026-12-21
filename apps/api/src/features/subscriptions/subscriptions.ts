@@ -11,6 +11,7 @@ import {
   db,
   gymCollection,
   isDuplicateKeyError,
+  toObjectId,
   userCollection,
 } from "../../core/db.js";
 import {
@@ -21,7 +22,16 @@ import {
   finishPendingCredit,
   freezeCollection,
 } from "../freeze/freezeCredit.js";
-import { withRedisLock } from "../../core/redisLock.js";
+import { logAudit } from "../../core/audit.js";
+import {
+  SubscriptionLockTimeoutError,
+  withRedisLock,
+} from "../../core/redisLock.js";
+import {
+  canAccessGym,
+  validateSubscriptionGymIds,
+  type GymIdsCheck,
+} from "../gyms/gyms.js";
 export {
   SubscriptionLockTimeoutError,
   withRedisLock,
@@ -62,6 +72,14 @@ export interface SaleSnapshot {
   nextPaymentDue: Date | null;
 }
 
+interface CancellationPlan {
+  actorId: string;
+  auditRows: { gymId: string | null; id: ObjectId }[];
+  shifts: { subscriptionId: ObjectId; startsAt: Date; endsAt: Date }[];
+}
+
+export const pendingCancellationFilter = { cancellation: { $exists: true } };
+
 interface SubscriptionFields {
   userId: ObjectId;
   startsAt: Date;
@@ -73,6 +91,9 @@ interface SubscriptionFields {
   createdAt: Date;
   /** Freezes whose credit was already applied to this period (idempotency marker) */
   freezeCredits?: ObjectId[];
+  cancellation?: CancellationPlan;
+  /** Identifies shifts already applied in case an older lock holder retries. */
+  cancellationShifts?: ObjectId[];
   /** Absent on periods created before pricing existed: no balance, no payments */
   sale?: SaleSnapshot;
   /** Client UUID of the sale request (unique where present) */
@@ -149,9 +170,11 @@ export async function createSequentialSubscription(
       ) {
         throw new SubscriptionUserNotFoundError("User not found.");
       }
-      // A freeze credit interrupted half-way must land before the new period
-      // is planned from the latest end, or it would overlap the late shift.
-      await finishPendingCredit(input.userId, assertOwned, database);
+      await finishPendingSubscriptionChanges(
+        input.userId,
+        assertOwned,
+        database,
+      );
       if (input.requestId) {
         // Under the per-member lock, so two concurrent submits cannot both miss.
         const existing = await subscriptionCollection(database).findOne({
@@ -217,22 +240,101 @@ export type CancelSubscriptionResult =
       shifted: SubscriptionDocument[];
     };
 
-/**
- * Cancels a period that has not started and pulls the member's later periods
- * forward by its duration. Read, re-check and write all happen under the same
- * per-user lock as createSequentialSubscription; the delete and the shifts go
- * out as one ordered bulkWrite.
- *
- * `canAccessGyms` is evaluated on the period re-read under the lock, so a
- * concurrent gym edit cannot slip past the scope check.
- */
+/** Completes persisted date changes before planning another timeline mutation. */
+export async function finishPendingSubscriptionChanges(
+  userId: ObjectId,
+  assertOwned: () => Promise<void>,
+  database: Db = db,
+): Promise<void> {
+  await finishPendingCredit(userId, assertOwned, database);
+  const collection = subscriptionCollection(database);
+  const pending = await collection
+    .find({ userId, ...pendingCancellationFilter })
+    .toArray();
+  for (const target of pending) {
+    await applyCancellation(
+      target,
+      target.cancellation!,
+      assertOwned,
+      database,
+    );
+  }
+}
+
+async function applyCancellation(
+  target: SubscriptionDocument,
+  plan: CancellationPlan,
+  assertOwned: () => Promise<void>,
+  database: Db,
+): Promise<void> {
+  const collection = subscriptionCollection(database);
+  if (plan.shifts.length) {
+    await assertOwned();
+    await collection.bulkWrite(
+      plan.shifts.map(({ subscriptionId, startsAt, endsAt }) => ({
+        updateOne: {
+          filter: {
+            _id: subscriptionId,
+            userId: target.userId,
+            cancellationShifts: { $ne: target._id },
+          },
+          update: {
+            $set: { startsAt, endsAt },
+            $addToSet: { cancellationShifts: target._id },
+          },
+        },
+      })),
+      { ordered: true },
+    );
+  }
+
+  const actorId = toObjectId(plan.actorId);
+  const actor = actorId
+    ? await userCollection(database).findOne(
+        { _id: actorId },
+        { projection: { email: 1 } },
+      )
+    : null;
+  const details = {
+    subscriptionId: target._id.toHexString(),
+    startsAt: target.startsAt.toISOString(),
+    endsAt: target.endsAt.toISOString(),
+    gymIds: (target.gymIds ?? []).map((gym) => gym.toHexString()),
+    shifted: plan.shifts.map(({ subscriptionId, startsAt, endsAt }) => ({
+      id: subscriptionId.toHexString(),
+      startsAt: startsAt.toISOString(),
+      endsAt: endsAt.toISOString(),
+    })),
+  };
+  for (const row of plan.auditRows) {
+    await assertOwned();
+    await logAudit(
+      { id: plan.actorId, email: actor?.email ?? null },
+      "subscription-cancelled",
+      target.userId.toHexString(),
+      details,
+      row.gymId,
+      row.id,
+      database,
+    );
+  }
+
+  await assertOwned();
+  await collection.deleteOne({
+    _id: target._id,
+    userId: target.userId,
+    ...pendingCancellationFilter,
+  });
+}
+
+/** Cancels a future period under the same lock used for freezes and payments. */
 export async function cancelScheduledSubscription(
   id: ObjectId,
   canAccessGyms: (gymIds: string[]) => boolean,
   database: Db = db,
+  actorId = "system",
 ): Promise<CancelSubscriptionResult> {
   const collection = subscriptionCollection(database);
-  // The lock is per member, so the owner must be known before locking.
   const preview = await collection.findOne(
     { _id: id },
     { projection: { userId: 1 } },
@@ -244,60 +346,85 @@ export async function cancelScheduledSubscription(
     USER_LOCK_LEASE_MS,
     USER_LOCK_WAIT_MS,
     async (assertOwned): Promise<CancelSubscriptionResult> => {
-      // Settle an interrupted freeze credit first so the periods read below,
-      // and the shift planned from them, are final.
-      await finishPendingCredit(preview.userId, assertOwned, database);
-      const target = await collection.findOne({ _id: id });
-      if (!target || !target.userId.equals(preview.userId)) {
-        return { status: "not-found" };
-      }
-      if (!canAccessGyms((target.gymIds ?? []).map((g) => g.toHexString()))) {
-        return { status: "out-of-scope" };
-      }
-      if (target.startsAt.getTime() <= Date.now()) {
-        return { status: "started" };
-      }
-      // Money was taken for this period: void the payments (refund in person)
-      // before it can go. Checked under the lock every payment also takes.
-      if (await hasLivePayments(id, database)) {
-        return { status: "has-payments" };
+      const current = await collection.findOne({
+        _id: id,
+        userId: preview.userId,
+      });
+      if (!current) return { status: "not-found" };
+      const gyms = [
+        ...new Set((current.gymIds ?? []).map((gym) => gym.toHexString())),
+      ];
+      if (!canAccessGyms(gyms)) return { status: "out-of-scope" };
+
+      await finishPendingSubscriptionChanges(
+        preview.userId,
+        assertOwned,
+        database,
+      );
+      let target = current;
+      let plan = current.cancellation;
+      if (!plan) {
+        const updated = await collection.findOne({
+          _id: id,
+          userId: preview.userId,
+        });
+        if (!updated) return { status: "not-found" };
+        target = updated;
+        if (target.startsAt.getTime() <= Date.now())
+          return { status: "started" };
+        if (await hasLivePayments(id, database))
+          return { status: "has-payments" };
+
+        const later = await collection
+          .find({ userId: target.userId, startsAt: { $gte: target.endsAt } })
+          .sort({ startsAt: 1, endsAt: 1, _id: 1 })
+          .toArray();
+        plan = {
+          actorId,
+          auditRows: (gyms.length ? gyms : [null]).map((gymId) => ({
+            gymId,
+            id: new ObjectId(),
+          })),
+          shifts: planSubscriptionCancellation(
+            target,
+            later.map((doc) => ({
+              id: doc._id.toHexString(),
+              startsAt: doc.startsAt,
+              endsAt: doc.endsAt,
+            })),
+          ).map((change) => ({
+            subscriptionId: new ObjectId(change.id),
+            startsAt: change.startsAt,
+            endsAt: change.endsAt,
+          })),
+        };
+
+        // Persist the absolute dates before touching any later period.
+        await assertOwned();
+        const claimed = await collection.updateOne(
+          {
+            _id: id,
+            userId: target.userId,
+            startsAt: { $eq: target.startsAt, $gt: new Date() },
+            cancellation: { $exists: false },
+          },
+          { $set: { cancellation: plan } },
+        );
+        if (!claimed.matchedCount) {
+          if (target.startsAt.getTime() <= Date.now())
+            return { status: "started" };
+          throw new SubscriptionLockTimeoutError();
+        }
+        await applyCancellation(target, plan, assertOwned, database);
       }
 
-      const later = await collection
-        .find({ userId: target.userId, _id: { $ne: id } })
+      const shifted = await collection
+        .find({
+          userId: target.userId,
+          _id: { $in: plan.shifts.map((shift) => shift.subscriptionId) },
+        })
         .sort({ startsAt: 1, endsAt: 1, _id: 1 })
         .toArray();
-      const plan = planSubscriptionCancellation(
-        target,
-        later.map((doc) => ({
-          id: doc._id.toHexString(),
-          startsAt: doc.startsAt,
-          endsAt: doc.endsAt,
-        })),
-      );
-      const byId = new Map(later.map((doc) => [doc._id.toHexString(), doc]));
-
-      await assertOwned();
-      await collection.bulkWrite(
-        [
-          { deleteOne: { filter: { _id: id } } },
-          ...plan.map((change) => ({
-            updateOne: {
-              filter: { _id: byId.get(change.id)!._id },
-              update: {
-                $set: { startsAt: change.startsAt, endsAt: change.endsAt },
-              },
-            },
-          })),
-        ],
-        { ordered: true },
-      );
-
-      const shifted = plan.map((change) => ({
-        ...byId.get(change.id)!,
-        startsAt: change.startsAt,
-        endsAt: change.endsAt,
-      }));
       return { status: "cancelled", cancelled: target, shifted };
     },
   );
@@ -309,15 +436,93 @@ export function findSubscription(
   return subscriptionCollection().findOne({ _id: id });
 }
 
-/** Replaces the gyms of one period; dates and the sequence are untouched. */
+type SetSubscriptionGymsResult =
+  | { status: "not-found" | "member-not-found" | "ended" | "cancelling" }
+  | {
+      status: "invalid-gyms";
+      reason: Extract<GymIdsCheck, { ok: false }>["reason"];
+    }
+  | {
+      status: "updated";
+      subscription: SubscriptionDocument;
+      before: string[];
+      changed: string[];
+    };
+
+/** Replaces the gyms after validating the edit against the locked period. */
 export async function setSubscriptionGymIds(
   id: ObjectId,
-  gymIds: readonly ObjectId[],
-): Promise<SubscriptionDocument | null> {
-  return subscriptionCollection().findOneAndUpdate(
+  gymIds: readonly string[],
+  caller: Parameters<typeof canAccessGym>[0],
+): Promise<SetSubscriptionGymsResult> {
+  const collection = subscriptionCollection();
+  const preview = await collection.findOne(
     { _id: id },
-    { $set: { gymIds: [...gymIds] } },
-    { returnDocument: "after" },
+    { projection: { userId: 1 } },
+  );
+  if (!preview) return { status: "not-found" };
+
+  return withRedisLock(
+    subscriptionUserLockKey(preview.userId.toHexString()),
+    USER_LOCK_LEASE_MS,
+    USER_LOCK_WAIT_MS,
+    async (assertOwned): Promise<SetSubscriptionGymsResult> => {
+      const period = await collection.findOne({
+        _id: id,
+        userId: preview.userId,
+      });
+      if (!period) return { status: "not-found" };
+      if (
+        !(await userCollection().findOne(
+          { _id: period.userId, erasureRequestId: { $exists: false } },
+          { projection: { _id: 1 } },
+        ))
+      ) {
+        return { status: "member-not-found" };
+      }
+      if (period.cancellation) return { status: "cancelling" };
+      if (period.endsAt.getTime() <= Date.now()) return { status: "ended" };
+      const requested = [
+        ...new Set(gymIds.map((gymId) => gymId.toLowerCase())),
+      ];
+      if (!requested.length)
+        return { status: "invalid-gyms", reason: "invalid" };
+
+      const before = (period.gymIds ?? []).map((gym) => gym.toHexString());
+      const added = requested.filter((gymId) => !before.includes(gymId));
+      const removed = before.filter((gymId) => !requested.includes(gymId));
+      if (removed.some((gymId) => !canAccessGym(caller, gymId))) {
+        return { status: "invalid-gyms", reason: "out-of-scope" };
+      }
+      // A retained gym can have been deactivated since the period was sold.
+      const check = added.length
+        ? await validateSubscriptionGymIds(added, caller)
+        : null;
+      if (check && !check.ok)
+        return { status: "invalid-gyms", reason: check.reason };
+
+      const kept = (period.gymIds ?? []).filter((gym) =>
+        requested.includes(gym.toHexString()),
+      );
+      await assertOwned();
+      const subscription = await collection.findOneAndUpdate(
+        {
+          _id: id,
+          userId: period.userId,
+          cancellation: { $exists: false },
+          $expr: { $eq: [{ $ifNull: ["$gymIds", []] }, period.gymIds ?? []] },
+        },
+        { $set: { gymIds: [...kept, ...(check?.ids ?? [])] } },
+        { returnDocument: "after" },
+      );
+      if (!subscription) throw new SubscriptionLockTimeoutError();
+      return {
+        status: "updated",
+        subscription,
+        before,
+        changed: [...added, ...removed],
+      };
+    },
   );
 }
 
@@ -351,6 +556,7 @@ export async function checkEntrySubscription(
         userId: new ObjectId(userId),
         startsAt: { $lte: now },
         endsAt: { $gte: now },
+        cancellation: { $exists: false },
       },
       { projection: { startsAt: 1, endsAt: 1, gymIds: 1 } },
     )
@@ -379,6 +585,7 @@ export async function listActiveSubscriptionGymIds(
         userId: new ObjectId(userId),
         startsAt: { $lte: now },
         endsAt: { $gte: now },
+        cancellation: { $exists: false },
       },
       { projection: { gymIds: 1 } },
     )
@@ -418,7 +625,11 @@ async function loadMemberTimeline(
     // Periods that ended before the freeze began cannot cover now, and the
     // credit only touches periods ending after it began.
     const docs = await subscriptionCollection()
-      .find({ userId: owner, endsAt: { $gt: openFreeze.startedAt } })
+      .find({
+        userId: owner,
+        endsAt: { $gt: openFreeze.startedAt },
+        cancellation: { $exists: false },
+      })
       .sort({ startsAt: 1, endsAt: 1, createdAt: 1, _id: 1 })
       .toArray();
     const previewed = previewFreezeCredit(
@@ -451,7 +662,11 @@ async function loadMemberTimeline(
   }
 
   const docs = await subscriptionCollection()
-    .find({ userId: owner, endsAt: { $gte: now } })
+    .find({
+      userId: owner,
+      endsAt: { $gte: now },
+      cancellation: { $exists: false },
+    })
     .sort({ startsAt: 1, endsAt: 1, createdAt: 1, _id: 1 })
     .toArray();
   const summary = summarizeSubscriptionTimeline(docs, now);
@@ -572,7 +787,11 @@ async function loadMyBilling(
   periods: MemberTimeline["periods"],
 ): Promise<MyBilling | null> {
   const priced = await subscriptionCollection()
-    .find({ userId: owner, sale: { $exists: true } })
+    .find({
+      userId: owner,
+      sale: { $exists: true },
+      cancellation: { $exists: false },
+    })
     .sort({ startsAt: 1, _id: 1 })
     .toArray();
   if (priced.length === 0) return null;

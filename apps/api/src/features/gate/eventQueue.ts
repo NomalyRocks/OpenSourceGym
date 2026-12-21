@@ -14,8 +14,8 @@ import {
 import { redis } from "../../core/redis.js";
 
 const QUEUE_KEY = "og:entry-events";
+const PROCESSING_KEY = "og:entry-events:processing";
 const DEAD_LETTER_KEY = "og:entry-events:dead";
-const scrubKey = (key: string) => `${key}:scrubbing`;
 const SCRUB_BATCH_SIZE = 128;
 
 const REDACT_EVENT = `
@@ -40,17 +40,56 @@ const PUSH_EVENT =
 return redis.call('lpush', KEYS[1], redact(ARGV[1], KEYS[2]))
 `;
 
-const BEGIN_SCRUB = `
-if redis.call('exists', KEYS[3], KEYS[4]) > 0 then return 0 end
-for i = 1, 2 do
-  if redis.call('exists', KEYS[i]) == 1 then
-    redis.call('rename', KEYS[i], KEYS[i + 2])
+const SCRUB_BATCH =
+  REDACT_EVENT +
+  `
+local size = redis.call('llen', KEYS[1])
+local start = math.max(0, size - tonumber(ARGV[1]))
+local last = math.min(size - 1, start + tonumber(ARGV[2]) - 1)
+for i, raw in ipairs(redis.call('lrange', KEYS[1], start, last)) do
+  local redacted = redact(raw, KEYS[2])
+  if redacted ~= raw then redis.call('lset', KEYS[1], start + i - 1, redacted) end
+end
+return size - last - 1
+`;
+
+const READ_PROCESSING =
+  REDACT_EVENT +
+  `
+local raw = redis.call('lindex', KEYS[1], -1)
+if not raw then return nil end
+local updated = redact(raw, KEYS[2])
+local ok, event = pcall(cjson.decode, updated)
+if ok and type(event) == 'table' and type(event.at) == 'string' then
+  if type(event.eventId) ~= 'string' or #event.eventId ~= 24
+      or not string.match(event.eventId, '^%x+$') then
+    event.eventId = ARGV[1]
+    updated = cjson.encode(event)
   end
 end
+if updated ~= raw then redis.call('lset', KEYS[1], -1, updated) end
+return updated
+`;
+
+const FINISH_PROCESSING =
+  REDACT_EVENT +
+  `
+local raw = redis.call('lindex', KEYS[1], -1)
+if not raw then return 0 end
+if ARGV[1] ~= '' then
+  local ok, event = pcall(cjson.decode, raw)
+  if not ok or type(event) ~= 'table' or event.eventId ~= ARGV[1] then return 0 end
+elseif raw ~= ARGV[2] then
+  return 0
+end
+if ARGV[4] == '1' then
+  redis.call('lpush', KEYS[2], redact(ARGV[3], KEYS[3]))
+end
+redis.call('rpop', KEYS[1])
 return 1
 `;
 
-const SCRUB_BATCH =
+const DRAIN_LEGACY_SCRUB =
   REDACT_EVENT +
   `
 local batch = redis.call('lpop', KEYS[2], tonumber(ARGV[1]))
@@ -62,34 +101,57 @@ end
 return redis.call('exists', KEYS[2])
 `;
 
-const POP_EVENT =
-  REDACT_EVENT +
-  `
-local raw = redis.call('rpop', KEYS[2]) or redis.call('rpop', KEYS[1])
-if raw then return redact(raw, KEYS[3]) end
-`;
-
-async function drainScrub(key: string): Promise<void> {
-  const keys = [key, scrubKey(key), erasedUsersKey];
-  const args = [String(SCRUB_BATCH_SIZE)];
-  while (await redis.eval(SCRUB_BATCH, { keys, arguments: args })) {
-    // Each batch releases Redis so producers and passage can continue.
+export async function scrubQueuedEntryEvents(userId: string): Promise<void> {
+  await redis.sAdd(erasedUsersKey, userId);
+  // Scan from newest to oldest without moving records. A head push is already
+  // redacted, and a tail pop can only make the next batch revisit scanned rows.
+  // Scan in transfer order so an event moving between lists is still covered.
+  for (const key of [QUEUE_KEY, PROCESSING_KEY, DEAD_LETTER_KEY]) {
+    const keys = [key, erasedUsersKey];
+    let remaining = await redis.lLen(key);
+    while (remaining > 0) {
+      remaining = Number(
+        await redis.eval(SCRUB_BATCH, {
+          keys,
+          arguments: [String(remaining), String(SCRUB_BATCH_SIZE)],
+        }),
+      );
+    }
   }
 }
 
-export async function scrubQueuedEntryEvents(userId: string): Promise<void> {
-  await redis.sAdd(erasedUsersKey, userId);
-  const keys = [
-    QUEUE_KEY,
-    DEAD_LETTER_KEY,
-    scrubKey(QUEUE_KEY),
-    scrubKey(DEAD_LETTER_KEY),
-  ];
-  for (;;) {
-    const started = await redis.eval(BEGIN_SCRUB, { keys });
-    await Promise.all([drainScrub(QUEUE_KEY), drainScrub(DEAD_LETTER_KEY)]);
-    if (started) return;
+async function recoverQueues(): Promise<void> {
+  // Previous versions could leave a scrub split across two keys at shutdown.
+  for (const key of [QUEUE_KEY, DEAD_LETTER_KEY]) {
+    const keys = [key, `${key}:scrubbing`, erasedUsersKey];
+    const args = [String(SCRUB_BATCH_SIZE)];
+    while (await redis.eval(DRAIN_LEGACY_SCRUB, { keys, arguments: args })) {
+      // Keep Redis responsive between batches.
+    }
   }
+  // Recover once before consuming, in FIFO order within each list. The
+  // in-flight event is first, then dead letters, then the untouched queue.
+  for (const key of [DEAD_LETTER_KEY, PROCESSING_KEY]) {
+    while ((await redis.lMove(key, QUEUE_KEY, "LEFT", "RIGHT")) !== null) {
+      // Each move is atomic even if this startup is interrupted.
+    }
+  }
+}
+
+function finishProcessing(
+  raw: string,
+  eventId: string | undefined,
+  deadLetter?: string,
+): Promise<unknown> {
+  return redis.eval(FINISH_PROCESSING, {
+    keys: [PROCESSING_KEY, DEAD_LETTER_KEY, erasedUsersKey],
+    arguments: [
+      eventId ?? "",
+      raw,
+      deadLetter ?? "",
+      deadLetter === undefined ? "0" : "1",
+    ],
+  });
 }
 
 function pushEvent(key: string, event: QueuedEvent): Promise<unknown> {
@@ -165,7 +227,7 @@ export interface EntryEventConsumer {
   isHealthy(): boolean;
 }
 
-// Consumes queued turnstile events in the background and writes them to entry_events
+// A deployment runs one API process consuming this queue.
 export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
   // These two flags must be defined BEFORE the 'error' listener: if Redis errors
   // during connect(), the listener fires immediately, and flags in the TDZ would
@@ -182,34 +244,51 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
     if (stopping) return; // Expected socket error during shutdown; stay quiet
     console.error("entry event consumer Redis error:", err);
   });
-  await consumer.connect();
+  try {
+    await consumer.connect();
+    await recoverQueues();
+  } catch (error) {
+    if (consumer.isOpen) consumer.destroy();
+    throw error;
+  }
 
   const loop = (async () => {
     while (!stopping) {
-      // Guard the ENTIRE loop: brPop rejects when the connection drops, and an
-      // unhandled promise would crash the entire API process in Node.
       try {
-        const raw = await consumer.eval(POP_EVENT, {
-          keys: [QUEUE_KEY, scrubKey(QUEUE_KEY), erasedUsersKey],
-        });
-        if (typeof raw !== "string") {
-          await wait(100);
-          continue;
+        // Check processing first in case the move or acknowledgement committed
+        // just before the Redis connection dropped.
+        if ((await redis.lLen(PROCESSING_KEY)) === 0) {
+          if (stopping) break;
+          await consumer.blMove(QUEUE_KEY, PROCESSING_KEY, "RIGHT", "LEFT", 1);
         }
+        if (stopping) break;
+        const raw = await redis.eval(READ_PROCESSING, {
+          keys: [PROCESSING_KEY, erasedUsersKey],
+          arguments: [new ObjectId().toHexString()],
+        });
+        if (typeof raw !== "string") continue;
 
-        let parsed: QueuedEvent;
+        let parsed: QueuedEvent | undefined;
         try {
           parsed = JSON.parse(raw) as QueuedEvent;
-          if (!parsed || typeof parsed.at !== "string") {
-            throw new Error("Queued entry event has no timestamp.");
-          }
-        } catch (err) {
-          // Do not log raw: the content may contain member identity data (PII)
-          console.error("unparseable entry event skipped:", err);
+        } catch {
+          // The raw payload can contain member data.
+        }
+        if (
+          typeof parsed?.at !== "string" ||
+          !Number.isFinite(Date.parse(parsed.at))
+        ) {
+          console.error("Invalid entry event moved to the dead-letter list");
+          const eventId =
+            typeof parsed?.eventId === "string" && parsed.eventId
+              ? parsed.eventId
+              : undefined;
+          await finishProcessing(raw, eventId, raw);
           continue;
         }
 
-        await writeEvent(parsed);
+        const deadLetter = await writeEvent(parsed);
+        if (!stopping) await finishProcessing(raw, parsed.eventId, deadLetter);
       } catch (err) {
         if (stopping) break;
         console.error("entry event consumer failed; retrying:", err);
@@ -221,10 +300,11 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
 
   // An event that cannot be persisted must not return to the queue head forever:
   // one bad record would stop the entire turnstile event stream.
-  async function writeEvent(queued: QueuedEvent): Promise<void> {
+  async function writeEvent(queued: QueuedEvent): Promise<string | undefined> {
     const { eventId, ...original } = queued;
-    const id = (eventId && toObjectId(eventId)) || new ObjectId();
-    const userId = original.userId ? toObjectId(original.userId) : null;
+    const id = new ObjectId(eventId);
+    const userId =
+      typeof original.userId === "string" ? toObjectId(original.userId) : null;
     const events = db.collection("entry_events");
     let event = original;
     const insert = async () => {
@@ -248,7 +328,21 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
         if (anonymous || !userId) {
           await insert();
         } else {
-          await withAccountEventWrite(userId, id, insert);
+          // Keep the registration through the post-insert check so account
+          // erasure and event persistence cannot overtake one another.
+          await withAccountEventWrite(userId, id, async () => {
+            await insert();
+            const member = await userCollection().findOne(
+              { _id: userId, erasureRequestId: { $exists: false } },
+              { projection: { _id: 1 } },
+            );
+            if (!member) {
+              await events.updateOne(
+                { _id: id, userId: original.userId },
+                { $set: anonymousMember },
+              );
+            }
+          });
         }
         return;
       } catch (error) {
@@ -274,8 +368,9 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
         anonymous = true;
       }
     }
-    if (!stopping) console.error("Entry event moved to the dead-letter list");
-    await pushEvent(stopping ? QUEUE_KEY : DEAD_LETTER_KEY, {
+    if (stopping) return;
+    console.error("Entry event moved to the dead-letter list");
+    return JSON.stringify({
       ...event,
       ...(anonymous ? anonymousMember : {}),
       eventId: id.toHexString(),
@@ -290,7 +385,7 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
       await Promise.race([loop, wait(2000)]);
     },
     isHealthy() {
-      return running && !stopping;
+      return running && !stopping && consumer.isReady;
     },
   };
 }

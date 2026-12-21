@@ -20,6 +20,7 @@ const mongoUri = process.env.TEST_MONGODB_URI;
 const redisUri = process.env.TEST_REDIS_URL;
 const queue = "og:entry-events";
 const dead = "og:entry-events:dead";
+const processing = "og:entry-events:processing";
 
 function signal() {
   let resolve!: () => void;
@@ -263,7 +264,7 @@ test(
       await mongoClient.connect();
       await connectRedis();
       await ensureIndexes();
-      await redis.del([queue, dead]);
+      await redis.del([queue, processing, dead]);
       await db
         .collection("gyms")
         .insertOne({ _id: gymId, name: "Deletion gym", active: true });
@@ -990,12 +991,16 @@ test(
       );
 
       await t.test(
-        "erasure scrubs both queues in place and the consumer anonymizes late events",
+        "erasure scrubs waiting, processing and dead-letter events in place",
         async () => {
           const member = await createUser();
           const id = await seedRequest(member);
           const live = event("queue-member", member.id);
           const failed = event("dead-member", member.id);
+          const inFlight = {
+            ...event("processing-member", member.id),
+            eventId: new ObjectId().toHexString(),
+          };
           const other = JSON.stringify(event("other-member", owner.id));
           await redis.rPush(queue, [
             other,
@@ -1003,6 +1008,7 @@ test(
             "unparseable",
           ]);
           await redis.rPush(dead, [JSON.stringify(failed), other]);
+          await redis.lPush(processing, JSON.stringify(inFlight));
           assert.equal((await approve(id)).status, 200);
           const anonymized = {
             userId: null,
@@ -1019,6 +1025,10 @@ test(
             ...anonymized,
           });
           assert.equal(deadRows[1], other);
+          assert.deepEqual(JSON.parse((await redis.lIndex(processing, 0))!), {
+            ...inFlight,
+            ...anonymized,
+          });
           await redis.rPop(queue);
 
           const late = event("late-member", member.id);
@@ -1055,15 +1065,103 @@ test(
             assert.deepEqual([row?.userId, row?.memberName], [null, null]);
             const messages = await until(
               () => redis.lRange(dead, 0, -1),
-              (rows) => rows.length === 3,
+              (rows) => rows.length === 1,
             );
             const { eventId, ...deadEvent } = JSON.parse(messages[0]!);
             assert.match(eventId, /^[0-9a-f]{24}$/);
-            assert.deepEqual(deadEvent, { ...invalid, ...anonymized });
+            assert.deepEqual(deadEvent, {
+              ...invalid,
+              ...anonymized,
+              autoExitedGymId: null,
+            });
+            assert.equal(
+              (await events.findOne({ _id: new ObjectId(inFlight.eventId) }))
+                ?.userId,
+              null,
+            );
+            assert.equal(
+              (await events.findOne({ deviceId: "dead-member" }))?.userId,
+              null,
+            );
           } finally {
             await consumer.stop();
             await redis.del(lifecycleKey);
             await db.command({ collMod: "entry_events", validator: {} });
+          }
+        },
+      );
+
+      await t.test(
+        "queue restart deduplicates committed work and acknowledges rewritten events in order",
+        async (sub) => {
+          await redis.del([queue, processing, dead]);
+          const committedId = new ObjectId();
+          const committed = event("already-written", owner.id);
+          await events.insertOne({
+            ...committed,
+            _id: committedId,
+            at: new Date(committed.at),
+          });
+          await redis.lPush(
+            processing,
+            JSON.stringify({
+              ...committed,
+              eventId: committedId.toHexString(),
+            }),
+          );
+          const replayed = event("dead-retry", owner.id);
+          await redis.lPush(dead, JSON.stringify(replayed));
+          await redis.lPush(queue, [
+            "malformed",
+            JSON.stringify(event("waiting", owner.id)),
+          ]);
+          const seen: string[] = [];
+          const original = Collection.prototype.insertOne;
+          sub.mock.method(
+            Collection.prototype,
+            "insertOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof original>
+            ) {
+              if (this.collectionName === "entry_events") {
+                seen.push(String(args[0].deviceId));
+                if (args[0].deviceId === replayed.deviceId) {
+                  // A scrub can rewrite the Redis value while the insert is in flight.
+                  const current = JSON.parse(
+                    (await redis.lIndex(processing, 0))!,
+                  );
+                  assert.match(current.eventId, /^[0-9a-f]{24}$/);
+                  await redis.lSet(
+                    processing,
+                    0,
+                    JSON.stringify({ ...current, memberName: null }),
+                  );
+                }
+              }
+              return original.apply(this, args);
+            },
+          );
+          const consumer = await startEntryEventConsumer();
+          try {
+            await until(() => events.findOne({ deviceId: "waiting" }), Boolean);
+            await until(
+              () => redis.lLen(processing),
+              (length) => length === 0,
+            );
+            assert.deepEqual(seen, [
+              "already-written",
+              "dead-retry",
+              "waiting",
+            ]);
+            assert.equal(
+              await events.countDocuments({ deviceId: "already-written" }),
+              1,
+            );
+            assert.deepEqual(await redis.lRange(dead, 0, -1), ["malformed"]);
+          } finally {
+            await consumer.stop();
+            await redis.del([queue, processing, dead]);
           }
         },
       );
@@ -1621,7 +1719,7 @@ test(
         async () => {
           const member = await createUser();
           const id = await seedRequest(member);
-          await redis.del([queue, dead]);
+          await redis.del([queue, processing, dead]);
           const backlog = Array.from({ length: 330 }, (_, index) =>
             event(String(index), index % 2 ? owner.id : member.id),
           );
@@ -1777,6 +1875,7 @@ test(
           await redis.del([
             queue,
             dead,
+            processing,
             `${queue}:scrubbing`,
             `${dead}:scrubbing`,
             ...signupKeys,

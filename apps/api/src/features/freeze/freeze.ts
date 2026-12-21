@@ -12,6 +12,8 @@ import type {
 import { findChainSettings, isDuplicateKeyError } from "../../core/db.js";
 import {
   subscriptionCollection,
+  finishPendingSubscriptionChanges,
+  pendingCancellationFilter,
   SubscriptionLockTimeoutError,
   subscriptionUserLockKey,
   USER_LOCK_LEASE_MS,
@@ -20,7 +22,6 @@ import {
 } from "../subscriptions/subscriptions.js";
 import {
   applyFreezeCredit,
-  finishPendingCredit,
   freezeCollection,
   type FreezeCreditChange,
   type FreezeDocument,
@@ -155,7 +156,11 @@ export async function checkEntryDuringFreeze(
   freeze: Pick<FreezeDocument, "startedAt" | "maxDays">,
 ): Promise<EntryAccess> {
   const periods = await subscriptionCollection()
-    .find({ userId: new ObjectId(userId), endsAt: { $gt: freeze.startedAt } })
+    .find({
+      userId: new ObjectId(userId),
+      endsAt: { $gt: freeze.startedAt },
+      cancellation: { $exists: false },
+    })
     .toArray();
   return evaluateEntryWithFreezeCredit(
     periods.map((p) => ({
@@ -196,8 +201,8 @@ export async function startFreeze(
     USER_LOCK_LEASE_MS,
     USER_LOCK_WAIT_MS,
     async (assertOwned): Promise<StartFreezeResult> => {
-      // Settle any interrupted credit first so the periods are final.
-      await finishPendingCredit(userId, assertOwned);
+      // Settle interrupted timeline changes before reading period dates.
+      await finishPendingSubscriptionChanges(userId, assertOwned);
       if (
         options.canManage &&
         !options.canManage(await listMemberGymIds(userId))
@@ -288,8 +293,8 @@ export async function endFreeze(
     USER_LOCK_LEASE_MS,
     how.lockWaitMs ?? USER_LOCK_WAIT_MS,
     async (assertOwned): Promise<EndFreezeResult> => {
-      // A half-applied earlier credit must land before this plan reads periods.
-      await finishPendingCredit(userId, assertOwned);
+      // Settle interrupted timeline changes before planning the freeze credit.
+      await finishPendingSubscriptionChanges(userId, assertOwned);
       if (how.canManage && !how.canManage(await listMemberGymIds(userId))) {
         return { status: "out-of-scope" };
       }
@@ -361,42 +366,52 @@ export async function endFreeze(
 }
 
 /**
- * Finishes this member's interrupted credit, if one exists, so the periods a
- * gate decision reads are final. The lookup uses the unsettled-freeze index's
- * filter, so members without a pending credit never take the user lock.
+ * Finishes interrupted timeline changes before an entry decision. Members
+ * without a pending credit or cancellation never take the subscription lock.
  * Throws SubscriptionLockTimeoutError when the lock stays busy.
  */
 export async function settlePendingCredit(userId: ObjectId): Promise<void> {
-  const pending = await freezeCollection().findOne(
-    { userId, endedAt: { $ne: null }, creditApplied: false },
-    { projection: { _id: 1 } },
-  );
-  if (!pending) return;
+  const [credit, cancellation] = await Promise.all([
+    freezeCollection().findOne(
+      { userId, endedAt: { $ne: null }, creditApplied: false },
+      { projection: { _id: 1 } },
+    ),
+    subscriptionCollection().findOne(
+      { userId, ...pendingCancellationFilter },
+      { projection: { _id: 1 } },
+    ),
+  ]);
+  if (!credit && !cancellation) return;
   await withRedisLock(
     subscriptionUserLockKey(userId.toHexString()),
     USER_LOCK_LEASE_MS,
     USER_LOCK_WAIT_MS,
-    (assertOwned) => finishPendingCredit(userId, assertOwned),
+    (assertOwned) => finishPendingSubscriptionChanges(userId, assertOwned),
   );
 }
 
 /**
- * Finishes every interrupted credit. Each member is handled under their lock;
- * a busy member is retried on the next sweep.
+ * Finishes interrupted freeze credits and cancellations under each member's
+ * lock. A busy member is retried on the next sweep.
  */
 export async function finishInterruptedCredits(): Promise<number> {
-  const userIds = await freezeCollection().distinct("userId", {
-    endedAt: { $ne: null },
-    creditApplied: false,
-  });
+  const pending = await Promise.all([
+    freezeCollection().distinct("userId", {
+      endedAt: { $ne: null },
+      creditApplied: false,
+    }),
+    subscriptionCollection().distinct("userId", pendingCancellationFilter),
+  ]);
+  const userIds = new Set(pending.flat().map((id) => id.toHexString()));
   let finished = 0;
   for (const userId of userIds) {
     try {
       await withRedisLock(
-        subscriptionUserLockKey(userId.toHexString()),
+        subscriptionUserLockKey(userId),
         USER_LOCK_LEASE_MS,
         USER_LOCK_WAIT_MS,
-        (assertOwned) => finishPendingCredit(userId, assertOwned),
+        (assertOwned) =>
+          finishPendingSubscriptionChanges(new ObjectId(userId), assertOwned),
       );
       finished += 1;
     } catch (error) {
@@ -404,7 +419,7 @@ export async function finishInterruptedCredits(): Promise<number> {
         error instanceof SubscriptionLockTimeoutError ||
         error instanceof AccountUnavailableError
       )) {
-        console.error("freeze credit recovery failed:", error);
+        console.error("subscription timeline recovery failed:", error);
       }
     }
   }

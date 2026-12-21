@@ -7,11 +7,12 @@ import { z } from "zod";
 import type { Payment, PaymentResult, Subscription } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
 import { logAudit, logAuditPerGym } from "../../core/audit.js";
-import { db, toObjectId } from "../../core/db.js";
+import { db, toObjectId, userCollection } from "../../core/db.js";
 import {
   accountMutationFor,
   authed,
   requireRole,
+  type SessionUser,
 } from "../../core/middleware.js";
 import { canAccessGym } from "../gyms/gyms.js";
 import {
@@ -32,7 +33,7 @@ import {
   loadUserNames,
   voidPayment,
 } from "./payments.js";
-import { paymentCollection } from "./paymentStore.js";
+import { paymentCollection, type PaymentDocument } from "./paymentStore.js";
 
 export const paymentsRouter: Router = Router();
 const mutateSubscription = accountMutationFor(async (req) => {
@@ -110,6 +111,41 @@ paymentsRouter.get(
   }),
 );
 
+async function paymentAuditActor(actorId: string, caller: SessionUser) {
+  if (actorId === caller.id) return caller;
+  const id = toObjectId(actorId);
+  const user = id
+    ? await userCollection().findOne({ _id: id }, { projection: { email: 1 } })
+    : null;
+  return { id: actorId, email: user?.email ?? null };
+}
+
+async function hasLegacyPaymentAudit(
+  payment: PaymentDocument,
+  action: "payment-recorded" | "payment-voided",
+): Promise<boolean> {
+  if (payment.balanceMinorAfter !== undefined) return false;
+  return Boolean(
+    await db.collection("audit_logs").findOne(
+      {
+        gymId: payment.gymId,
+        action,
+        "details.paymentId": payment._id.toHexString(),
+      },
+      { projection: { _id: 1 } },
+    ),
+  );
+}
+
+function sendCancelling(res: Response): void {
+  sendApiError(
+    res,
+    409,
+    "SUBSCRIPTION_CANCELLING",
+    "This subscription period is being cancelled.",
+  );
+}
+
 paymentsRouter.post(
   "/subscriptions/:id/payments",
   requireRole("owner", "admin", "staff"),
@@ -135,18 +171,44 @@ paymentsRouter.post(
       return;
     }
     try {
-      const result = await recordPayment({
-        subscriptionId: id,
-        amountMinor: parsed.data.amountMinor,
-        method: parsed.data.method,
-        gymId,
-        note: parsed.data.note || null,
-        requestId: parsed.data.requestId,
-        recordedBy: req.user.id,
-      });
+      const result = await recordPayment(
+        {
+          subscriptionId: id,
+          amountMinor: parsed.data.amountMinor,
+          method: parsed.data.method,
+          gymId,
+          note: parsed.data.note || null,
+          requestId: parsed.data.requestId,
+          recordedBy: req.user.id,
+        },
+        db,
+        async (payment, standing) => {
+          if (await hasLegacyPaymentAudit(payment, "payment-recorded")) return;
+          await logAudit(
+            await paymentAuditActor(payment.recordedBy, req.user),
+            "payment-recorded",
+            payment.userId ?? undefined,
+            {
+              paymentId: payment._id.toHexString(),
+              subscriptionId: id.toHexString(),
+              amountMinor: payment.amountMinor,
+              currency: payment.currency,
+              method: payment.method,
+              packageName: payment.packageName,
+              custom: payment.packageId === null,
+              balanceMinor: payment.balanceMinorAfter ?? standing.balanceMinor,
+            },
+            payment.gymId,
+            payment._id,
+          );
+        },
+      );
       switch (result.status) {
         case "not-found":
           sendSubscriptionNotFound(res);
+          return;
+        case "cancelling":
+          sendCancelling(res);
           return;
         case "unpriced":
           sendApiError(
@@ -180,24 +242,6 @@ paymentsRouter.post(
             "The payment is larger than the outstanding balance.",
           );
           return;
-      }
-      if (result.status === "recorded") {
-        await logAudit(
-          req.user,
-          "payment-recorded",
-          result.payment.userId ?? undefined,
-          {
-            paymentId: result.payment._id.toHexString(),
-            subscriptionId: id.toHexString(),
-            amountMinor: result.payment.amountMinor,
-            currency: result.payment.currency,
-            method: result.payment.method,
-            packageName: result.payment.packageName,
-            custom: result.payment.packageId === null,
-            balanceMinor: result.standing.balanceMinor,
-          },
-          result.payment.gymId,
-        );
       }
       const names = await loadUserNames([result.payment.recordedBy]);
       const body: PaymentResult = {
@@ -253,21 +297,33 @@ paymentsRouter.post(
     let result: Awaited<ReturnType<typeof voidPayment>>;
     try {
       result = await withAccountMutation(targetId, () =>
-        voidPayment(id, req.user.id, parsed.data.reason, db, async (voided) => {
-          await logAudit(
-            req.user,
-            "payment-voided",
-            voided.userId ?? undefined,
-            {
-              paymentId: id.toHexString(),
-              subscriptionId: voided.subscriptionId.toHexString(),
-              amountMinor: voided.amountMinor,
-              currency: voided.currency,
-              reason: parsed.data.reason,
-            },
-            voided.gymId,
-          );
-        }),
+        voidPayment(
+          id,
+          req.user.id,
+          parsed.data.reason,
+          db,
+          async (voided, auditId) => {
+            if (
+              !voided.void ||
+              (await hasLegacyPaymentAudit(voided, "payment-voided"))
+            )
+              return;
+            await logAudit(
+              await paymentAuditActor(voided.void.by, req.user),
+              "payment-voided",
+              voided.userId ?? undefined,
+              {
+                paymentId: id.toHexString(),
+                subscriptionId: voided.subscriptionId.toHexString(),
+                amountMinor: voided.amountMinor,
+                currency: voided.currency,
+                reason: voided.void.reason,
+              },
+              voided.gymId,
+              auditId,
+            );
+          },
+        ),
       );
     } catch (error) {
       if (error instanceof AccountUnavailableError) {
@@ -337,6 +393,10 @@ paymentsRouter.patch(
       );
       return;
     }
+    if (subscription.cancellation) {
+      sendCancelling(res);
+      return;
+    }
     if (!subscription.sale) {
       sendApiError(
         res,
@@ -347,12 +407,13 @@ paymentsRouter.patch(
       return;
     }
     const before = await subscriptionCollection().findOneAndUpdate(
-      { _id: id, sale: { $exists: true } },
+      { _id: id, sale: { $exists: true }, cancellation: { $exists: false } },
       { $set: { "sale.nextPaymentDue": parsed.data.nextPaymentDue } },
       { returnDocument: "before" },
     );
     if (!before) {
-      sendSubscriptionNotFound(res);
+      if ((await findSubscription(id))?.cancellation) sendCancelling(res);
+      else sendSubscriptionNotFound(res);
       return;
     }
     const updated = {

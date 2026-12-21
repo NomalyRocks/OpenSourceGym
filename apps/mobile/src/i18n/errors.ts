@@ -54,6 +54,7 @@ const codeMessages = {
   NOT_FROZEN: "Your membership is not frozen.",
   NO_ACTIVE_PERIOD:
     "You need a running membership period to freeze your membership.",
+  SUBSCRIPTION_CANCELLING: "This subscription period is being cancelled.",
   SUBSCRIPTION_BUSY:
     "Your membership is being updated. Please try again in a moment.",
   BANNED: "Your membership is banned. Please contact reception.",

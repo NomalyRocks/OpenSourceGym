@@ -705,7 +705,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Record a payment against a sold period",
         ...requiredRole(
           "owner | admin | staff (gymId in scope and on the period)",
-          "Runs under the member's subscription lock; amountMinor above the balance is PAYMENT_EXCEEDS_BALANCE. A repeated requestId returns the existing payment. Errors: SUBSCRIPTION_UNPRICED, PAYMENT_GYM_NOT_ON_PERIOD, REQUEST_ID_CONFLICT",
+          "Runs under the member's subscription lock; amountMinor above the balance is PAYMENT_EXCEEDS_BALANCE. A repeated requestId returns the existing payment and repairs a missing audit row. Errors: SUBSCRIPTION_CANCELLING, SUBSCRIPTION_UNPRICED, PAYMENT_GYM_NOT_ON_PERIOD, REQUEST_ID_CONFLICT",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(recordPaymentRequestSchema),
@@ -725,7 +725,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Change the promised payment date of a period",
         ...requiredRole(
           "owner | admin (a gym of the period must be in scope)",
-          "Sets or clears nextPaymentDue; the price and payments are untouched",
+          "Sets or clears nextPaymentDue. Pending cancellation returns SUBSCRIPTION_CANCELLING",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(updateSubscriptionSaleRequestSchema),
@@ -744,7 +744,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Void a payment",
         ...requiredRole(
           "owner | admin (the payment's gym must be in scope)",
-          "Under the member's subscription lock, shared with account erasure. Erased members return PAYMENT_NOT_FOUND. Once only (PAYMENT_ALREADY_VOIDED); a voided payment no longer counts toward the balance or cash totals",
+          "Under the member's subscription lock, shared with account erasure. Erased members return PAYMENT_NOT_FOUND. A repeated void repairs a missing audit before returning PAYMENT_ALREADY_VOIDED. Voided payments are excluded from the balance and cash totals",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(voidPaymentRequestSchema),
@@ -854,7 +854,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Cancel a subscription period that has not started",
         ...requiredRole(
           "owner | admin | staff (access to every gym on the period)",
-          "Deletes a not-yet-started period and moves the member's later periods earlier by its duration; refused with SUBSCRIPTION_STARTED once it has begun and with SUBSCRIPTION_HAS_PAYMENTS while it has non-voided payments",
+          "Moves later periods earlier using a persisted plan, then deletes the target. Repeating DELETE resumes an interrupted plan. Starting a new cancellation returns SUBSCRIPTION_STARTED once the period has begun or SUBSCRIPTION_HAS_PAYMENTS while it has non-voided payments",
         ),
         requestParams: { path: idPathParams },
         responses: protectedResponses({
@@ -875,7 +875,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Change the gyms of a subscription period",
         ...requiredRole(
           "owner | admin | staff (only gyms in scope may be added or removed)",
-          "Replaces the gyms of a current or future period without changing its dates",
+          "Checks scope against the period re-read under the member's subscription lock. Returns SUBSCRIPTION_CANCELLING for a pending cancellation and SUBSCRIPTION_BUSY on lock timeout",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(setSubscriptionGymsRequestSchema),
@@ -887,6 +887,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
           "400": apiErrorResponse,
           "404": apiErrorResponse,
           "409": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },

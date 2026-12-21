@@ -135,13 +135,13 @@ export async function passGate({
   const beforeSubscriptionFailure = await beforeSubscription?.();
   if (beforeSubscriptionFailure) return deny(beforeSubscriptionFailure);
 
-  // An interrupted freeze credit is settled first, so the periods judged below
-  // are final. A failure is logged and the scan continues with the normal check.
+  // Settle interrupted timeline changes before checking entry. The normal
+  // eligibility check still runs if recovery fails.
   if (direction === "in" && user.role === "member") {
     try {
       await settlePendingCredit(new ObjectId(user.id));
     } catch (error) {
-      console.error("pending freeze credit settle failed:", error);
+      console.error("pending subscription timeline recovery failed:", error);
     }
   }
 

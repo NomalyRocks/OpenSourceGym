@@ -26,7 +26,14 @@ export interface PaymentFields {
   packageId?: ObjectId | null;
   /** Client UUID, unique */
   requestId: string;
-  void: { at: Date; by: string; reason: string | null } | null;
+  /** Snapshot for repairing the original audit. Absent on legacy rows. */
+  balanceMinorAfter?: number;
+  void: {
+    at: Date;
+    by: string;
+    reason: string | null;
+    auditId?: ObjectId;
+  } | null;
 }
 
 export type PaymentDocument = PaymentFields & { _id: ObjectId };

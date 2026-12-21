@@ -36,6 +36,7 @@ export type RecordPaymentResult =
   | { status: "not-found" }
   /** The period predates pricing */
   | { status: "unpriced" }
+  | { status: "cancelling" }
   | { status: "gym-not-on-period" }
   | { status: "request-conflict" }
   | { status: "exceeds-balance"; balanceMinor: number }
@@ -68,6 +69,7 @@ export async function standingOf(
 export async function recordPayment(
   input: RecordPaymentInput,
   database: Db = db,
+  onRecorded?: (payment: PaymentDocument, standing: Standing) => Promise<void>,
 ): Promise<RecordPaymentResult> {
   const subscriptions = subscriptionCollection(database);
   const payments = paymentCollection(database);
@@ -90,12 +92,14 @@ export async function recordPayment(
         !subscription ||
         !subscription.userId.equals(preview.userId) ||
         !(await userCollection(database).findOne(
-          { _id: subscription.userId },
+          { _id: subscription.userId, erasureRequestId: { $exists: false } },
           { projection: { _id: 1 } },
         ))
       ) {
         return { status: "not-found" };
       }
+      if (subscription.cancellation) return { status: "cancelling" };
+
       const replay = async (): Promise<RecordPaymentResult | null> => {
         const existing = await payments.findOne({ requestId: input.requestId });
         if (!existing) return null;
@@ -109,15 +113,16 @@ export async function recordPayment(
         ) {
           return { status: "request-conflict" };
         }
-        return {
-          status: "replayed",
-          payment: existing,
-          standing: await standingOf(
-            input.subscriptionId,
-            subscription.sale?.priceMinor ?? 0,
-            database,
-          ),
-        };
+        const standing = await standingOf(
+          input.subscriptionId,
+          subscription.sale?.priceMinor ?? 0,
+          database,
+        );
+        if (onRecorded) {
+          await assertOwned();
+          await onRecorded(existing, standing);
+        }
+        return { status: "replayed", payment: existing, standing };
       };
       const replayed = await replay();
       if (replayed) return replayed;
@@ -141,6 +146,10 @@ export async function recordPayment(
         return { status: "exceeds-balance", balanceMinor: before.balanceMinor };
       }
 
+      const standing = balanceFromPaid(
+        sale.priceMinor,
+        before.paidMinor + input.amountMinor,
+      );
       const doc = {
         subscriptionId: input.subscriptionId,
         userId: subscription.userId.toHexString(),
@@ -155,19 +164,14 @@ export async function recordPayment(
         packageName: sale.packageName,
         packageId: sale.packageId,
         requestId: input.requestId,
+        balanceMinorAfter: standing.balanceMinor,
         void: null,
       };
       await assertOwned();
+      let payment: PaymentDocument;
       try {
         const inserted = await payments.insertOne(doc);
-        return {
-          status: "recorded",
-          payment: { ...doc, _id: inserted.insertedId },
-          standing: balanceFromPaid(
-            sale.priceMinor,
-            before.paidMinor + input.amountMinor,
-          ),
-        };
+        payment = { ...doc, _id: inserted.insertedId };
       } catch (error) {
         // The unique index catches a requestId that slipped past the read.
         if (isDuplicateKeyError(error)) {
@@ -175,6 +179,11 @@ export async function recordPayment(
         }
         throw error;
       }
+      if (onRecorded) {
+        await assertOwned();
+        await onRecorded(payment, standing);
+      }
+      return { status: "recorded", payment, standing };
     },
   );
 }
@@ -201,7 +210,7 @@ export async function voidPayment(
   by: string,
   reason: string,
   database: Db = db,
-  onVoided?: (payment: PaymentDocument) => Promise<void>,
+  onVoided?: (payment: PaymentDocument, auditId: ObjectId) => Promise<void>,
 ): Promise<VoidPaymentResult> {
   const payments = paymentCollection(database);
   const preview = await payments.findOne({ _id: id });
@@ -217,21 +226,51 @@ export async function voidPayment(
         !payment?.userId ||
         payment.userId !== preview.userId ||
         !(await userCollection(database).findOne(
-          { _id: new Oid(payment.userId) },
+          {
+            _id: new Oid(payment.userId),
+            erasureRequestId: { $exists: false },
+          },
           { projection: { _id: 1 } },
         ))
       )
         return { status: "not-found" };
-      if (payment.void) return { status: "already-voided" };
+      if (payment.void) {
+        if (onVoided) {
+          await assertOwned();
+          let auditId = payment.void.auditId;
+          if (!auditId) {
+            const updated = await payments.findOneAndUpdate(
+              {
+                _id: id,
+                userId: payment.userId,
+                "void.auditId": { $exists: false },
+              },
+              { $set: { "void.auditId": new Oid() } },
+              { returnDocument: "after" },
+            );
+            auditId = (
+              updated ??
+              (await payments.findOne({ _id: id, userId: payment.userId }))
+            )?.void?.auditId;
+            if (!auditId) return { status: "not-found" };
+          }
+          await onVoided(payment, auditId);
+        }
+        return { status: "already-voided" };
+      }
 
       await assertOwned();
+      const auditId = new Oid();
       const voided = await payments.findOneAndUpdate(
         { _id: id, userId: payment.userId, void: null },
-        { $set: { void: { at: new Date(), by, reason } } },
+        { $set: { void: { at: new Date(), by, reason, auditId } } },
         { returnDocument: "after" },
       );
       if (!voided) return { status: "not-found" };
-      if (onVoided) await onVoided(voided);
+      if (onVoided) {
+        await assertOwned();
+        await onVoided(voided, auditId);
+      }
       const subscription = await subscriptionCollection(database).findOne({
         _id: voided.subscriptionId,
       });

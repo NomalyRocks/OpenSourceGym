@@ -66,6 +66,16 @@ export async function ensureIndexes(database: Db = db): Promise<void> {
     { name: "subscriptions_user_ends_at" },
   );
 
+  await ensureIndex(
+    database,
+    "subscriptions",
+    { userId: 1 },
+    {
+      name: "subscriptions_pending_cancellation",
+      partialFilterExpression: { cancellation: { $exists: true } },
+    },
+  );
+
   // Per-gym reports and the entry check: subscription periods listing a gym
   // (multikey on gymIds), by end date.
   await ensureIndex(

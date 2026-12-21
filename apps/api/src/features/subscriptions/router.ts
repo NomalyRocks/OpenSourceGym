@@ -1,12 +1,11 @@
 import { Router, type Response } from "express";
-import { ObjectId } from "mongodb";
 import { z } from "zod";
 import type {
   CancelSubscriptionResponse,
   PackageDuration,
 } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
-import { toObjectId, userCollection } from "../../core/db.js";
+import { db, toObjectId, userCollection } from "../../core/db.js";
 import { logAuditPerGym } from "../../core/audit.js";
 import {
   accountMutationFor,
@@ -290,78 +289,59 @@ subscriptionsRouter.put(
       sendApiError(res, 400, "INVALID_GYMS", "Select at least one active gym.");
       return;
     }
-    const subscription = await findSubscription(subscriptionId);
-    if (!subscription) {
-      sendApiError(
-        res,
-        404,
-        "SUBSCRIPTION_NOT_FOUND",
-        "Subscription not found.",
-      );
-      return;
-    }
-    if (subscription.endsAt.getTime() <= Date.now()) {
-      sendApiError(
-        res,
-        409,
-        "SUBSCRIPTION_ENDED",
-        "This subscription period has already ended.",
-      );
-      return;
-    }
-    const before = (subscription.gymIds ?? []).map((id) => id.toHexString());
-    const requested = [
-      ...new Set(parsed.data.gymIds.map((id) => id.toLowerCase())),
-    ];
-    if (requested.length === 0) {
-      sendApiError(res, 400, "INVALID_GYMS", "Select at least one active gym.");
-      return;
-    }
-    const added = requested.filter((id) => !before.includes(id));
-    const removed = before.filter((id) => !requested.includes(id));
-    if (removed.some((id) => !canAccessGym(req.user, id))) {
-      sendApiError(
-        res,
-        403,
-        "GYM_OUT_OF_SCOPE",
-        "A selected gym is outside your scope.",
-      );
-      return;
-    }
-    // Only newly added gyms must be active and in scope; gyms already on the
-    // period are kept even if one has since been deactivated.
-    if (added.length > 0) {
-      const gymCheck = await validateSubscriptionGymIds(added, req.user);
-      if (!gymCheck.ok) {
-        sendGymCheckError(res, gymCheck.reason);
+    const result = await setSubscriptionGymIds(
+      subscriptionId,
+      parsed.data.gymIds,
+      req.user,
+    );
+    switch (result.status) {
+      case "not-found":
+        sendApiError(
+          res,
+          404,
+          "SUBSCRIPTION_NOT_FOUND",
+          "Subscription not found.",
+        );
         return;
+      case "member-not-found":
+        sendApiError(res, 404, "USER_NOT_FOUND", "User not found.");
+        return;
+      case "ended":
+        sendApiError(
+          res,
+          409,
+          "SUBSCRIPTION_ENDED",
+          "This subscription period has already ended.",
+        );
+        return;
+      case "cancelling":
+        sendApiError(
+          res,
+          409,
+          "SUBSCRIPTION_CANCELLING",
+          "This subscription period is being cancelled.",
+        );
+        return;
+      case "invalid-gyms":
+        sendGymCheckError(res, result.reason);
+        return;
+      case "updated": {
+        const { subscription, before, changed } = result;
+        await logAuditPerGym(
+          req.user,
+          "subscription-gyms-updated",
+          subscription.userId.toHexString(),
+          {
+            subscriptionId: subscriptionId.toHexString(),
+            before,
+            after: subscription.gymIds.map((id) => id.toHexString()),
+          },
+          changed,
+        );
+        const [body] = await toSubscriptionDtos([subscription], req.user);
+        res.json(body);
       }
     }
-    const kept = (subscription.gymIds ?? []).filter((id) =>
-      requested.includes(id.toHexString()),
-    );
-    const next = [...kept, ...added.map((id) => new ObjectId(id))];
-    const updated = await setSubscriptionGymIds(subscriptionId, next);
-    if (!updated) {
-      sendApiError(
-        res,
-        404,
-        "SUBSCRIPTION_NOT_FOUND",
-        "Subscription not found.",
-      );
-      return;
-    }
-    const after = next.map((id) => id.toHexString());
-    // One row per gym whose membership changed, so each gym's admins see it.
-    await logAuditPerGym(
-      req.user,
-      "subscription-gyms-updated",
-      updated.userId.toHexString(),
-      { subscriptionId: subscriptionId.toHexString(), before, after },
-      [...added, ...removed],
-    );
-    const [body] = await toSubscriptionDtos([updated], req.user);
-    res.json(body);
   }),
 );
 
@@ -385,6 +365,8 @@ subscriptionsRouter.delete(
       const result = await cancelScheduledSubscription(
         subscriptionId,
         (gymIds) => gymIds.every((gymId) => canAccessGym(req.user, gymId)),
+        db,
+        req.user.id,
       );
       switch (result.status) {
         case "not-found":
@@ -420,25 +402,7 @@ subscriptionsRouter.delete(
           );
           return;
       }
-      const { cancelled, shifted } = result;
-      const gymHexIds = (cancelled.gymIds ?? []).map((id) => id.toHexString());
-      await logAuditPerGym(
-        req.user,
-        "subscription-cancelled",
-        cancelled.userId.toHexString(),
-        {
-          subscriptionId: cancelled._id.toHexString(),
-          startsAt: cancelled.startsAt.toISOString(),
-          endsAt: cancelled.endsAt.toISOString(),
-          gymIds: gymHexIds,
-          shifted: shifted.map((doc) => ({
-            id: doc._id.toHexString(),
-            startsAt: doc.startsAt.toISOString(),
-            endsAt: doc.endsAt.toISOString(),
-          })),
-        },
-        gymHexIds,
-      );
+      const { shifted } = result;
       const body: CancelSubscriptionResponse = {
         ok: true,
         shifted: await toSubscriptionDtos(shifted, req.user),

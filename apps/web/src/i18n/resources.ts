@@ -1,4 +1,6 @@
 const tr = {
+  "This subscription period is being cancelled.":
+    "Bu üyelik dönemi iptal ediliyor.",
   "FACILITY MANAGEMENT SYSTEM": "TESİS YÖNETİM SİSTEMİ",
   "SET.": "AYARLA.",
   "REP.": "TEKRARLA.",

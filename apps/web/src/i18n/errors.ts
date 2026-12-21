@@ -88,6 +88,7 @@ const codeMessages: Record<ApiErrorCode, WebTranslationKey> = {
   MFA_INVALID: "The verification code is invalid or has expired.",
   USER_NOT_FOUND: "The user was not found.",
   INVALID_SUBSCRIPTION: "Select a valid user and subscription plan.",
+  SUBSCRIPTION_CANCELLING: "This subscription period is being cancelled.",
   SUBSCRIPTION_BUSY:
     "A subscription operation is in progress. Please try again.",
   INVALID_USER: "Invalid user.",

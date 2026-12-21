@@ -574,6 +574,280 @@ test(
       );
 
       await t.test(
+        "cancellation resumes partial shifts and preserves one audit per gym",
+        async (sub) => {
+          const userId = new ObjectId();
+          await sell(userId, 5_000);
+          const target = await sell(userId, 5_000);
+          const later = [await sell(userId, 5_000), await sell(userId, 5_000)];
+          const subscriptions = subscriptionCollection();
+          const originalBulkWrite = Collection.prototype.bulkWrite;
+          const interruptedShift = sub.mock.method(
+            Collection.prototype,
+            "bulkWrite",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof originalBulkWrite>
+            ) {
+              if (this.collectionName === "subscriptions") {
+                await originalBulkWrite.call(
+                  this,
+                  args[0].slice(0, 1),
+                  args[1],
+                );
+                throw new Error("Injected interruption after the first shift");
+              }
+              return originalBulkWrite.apply(this, args);
+            },
+          );
+          const cancel = () =>
+            cancelScheduledSubscription(target.id, () => true, db, owner.id);
+          await assert.rejects(cancel, /interruption after the first shift/);
+          interruptedShift.mock.restore();
+
+          const planned = (await subscriptions.findOne({ _id: target.id }))
+            ?.cancellation;
+          assert.ok(planned);
+          assert.equal(planned.shifts.length, 2);
+          assert.deepEqual(
+            (await subscriptions.findOne({ _id: later[0]!.id }))?.startsAt,
+            target.startsAt,
+          );
+          assert.deepEqual(
+            (await subscriptions.findOne({ _id: later[1]!.id }))?.startsAt,
+            later[1]!.startsAt,
+          );
+          assert.equal((await pay(target.id, 100)).status, "cancelling");
+          const edit = await request<ApiErrorResponse>(
+            owner.cookie,
+            `/subscriptions/${target.id}/gyms`,
+            {
+              gymIds: [gymA.toHexString()],
+            },
+            "PUT",
+          );
+          assert.equal(edit.body.code, "SUBSCRIPTION_CANCELLING");
+
+          const originalDelete = Collection.prototype.deleteOne;
+          const interruptedDelete = sub.mock.method(
+            Collection.prototype,
+            "deleteOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof originalDelete>
+            ) {
+              if (
+                this.collectionName === "subscriptions" &&
+                target.id.equals(args[0]?._id)
+              ) {
+                throw new Error("Injected interruption before final deletion");
+              }
+              return originalDelete.apply(this, args);
+            },
+          );
+          await assert.rejects(cancel, /interruption before final deletion/);
+          interruptedDelete.mock.restore();
+
+          const auditFilter = {
+            action: "subscription-cancelled",
+            "details.subscriptionId": target.id.toHexString(),
+          };
+          const audits = db.collection("audit_logs");
+          assert.equal(await audits.countDocuments(auditFilter), 2);
+          const retried = await request<{
+            shifted: { startsAt: string; endsAt: string }[];
+          }>(owner.cookie, `/subscriptions/${target.id}`, {}, "DELETE");
+          assert.equal(retried.status, 200);
+          assert.deepEqual(
+            retried.body.shifted.map(({ startsAt, endsAt }) => [
+              startsAt,
+              endsAt,
+            ]),
+            planned.shifts.map(({ startsAt, endsAt }) => [
+              startsAt.toISOString(),
+              endsAt.toISOString(),
+            ]),
+          );
+          assert.equal(
+            await subscriptions.countDocuments({ _id: target.id }),
+            0,
+          );
+          const auditIds = await audits.distinct("_id", auditFilter);
+          assert.deepEqual(
+            auditIds.map(String).sort(),
+            planned.auditRows.map(({ id }) => String(id)).sort(),
+          );
+        },
+      );
+
+      await t.test(
+        "gym edits check the period again after waiting for the subscription lock",
+        async (sub) => {
+          const staff = await signIn("staff", [gymA.toHexString()]);
+          const userId = new ObjectId();
+          const period = await sell(userId, 5_000, { gymIds: [gymA] });
+          const key = subscriptionUserLockKey(userId.toHexString());
+          const waiting = signal();
+          const originalSet = redis.set;
+          sub.mock.method(
+            redis,
+            "set",
+            async (...args: Parameters<typeof originalSet>) => {
+              const result = await originalSet.apply(redis, args);
+              if (args[0] === key && result === null) waiting.resolve();
+              return result;
+            },
+          );
+          let edit:
+            Promise<{ status: number; body: ApiErrorResponse }> | undefined;
+          await withRedisLock(
+            key,
+            USER_LOCK_LEASE_MS,
+            USER_LOCK_WAIT_MS,
+            async () => {
+              edit = request<ApiErrorResponse>(
+                staff.cookie,
+                `/subscriptions/${period.id}/gyms`,
+                {
+                  gymIds: [gymA.toHexString()],
+                },
+                "PUT",
+              );
+              assert.equal(
+                await Promise.race([
+                  waiting.promise.then(() => "waiting"),
+                  edit.then(() => "finished"),
+                ]),
+                "waiting",
+              );
+              await subscriptionCollection().updateOne(
+                { _id: period.id },
+                { $set: { gymIds: [gymA, gymB] } },
+              );
+            },
+          );
+          const result = await edit;
+          assert.equal(result?.status, 403);
+          assert.equal(result?.body.code, "GYM_OUT_OF_SCOPE");
+          assert.deepEqual(
+            (await subscriptionCollection().findOne({ _id: period.id }))
+              ?.gymIds,
+            [gymA, gymB],
+          );
+        },
+      );
+
+      await t.test(
+        "payment and void retries repair missing audits without duplicates",
+        async (sub) => {
+          const period = await sell(new ObjectId(), 5_000);
+          const auditors = db.collection("audit_logs");
+          const originalUpdate = Collection.prototype.updateOne;
+          let unavailable = "payment-recorded";
+          sub.mock.method(
+            Collection.prototype,
+            "updateOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof originalUpdate>
+            ) {
+              const update = args[1] as { $setOnInsert?: { action?: string } };
+              if (
+                this.collectionName === "audit_logs" &&
+                update.$setOnInsert?.action === unavailable
+              ) {
+                throw new Error("Injected audit write outage");
+              }
+              return originalUpdate.apply(this, args);
+            },
+          );
+          const post = (path: string, body: unknown) =>
+            fetch(base + path, {
+              method: "POST",
+              headers: {
+                cookie: owner.cookie,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(body),
+            });
+          const path = `/subscriptions/${period.id}/payments`;
+          const body = {
+            amountMinor: 1_000,
+            method: "cash",
+            gymId: gymA.toHexString(),
+            requestId: randomUUID(),
+          };
+          const failed = await post(path, body);
+          assert.equal(failed.status, 500);
+          await failed.text();
+          const payment = await paymentCollection().findOne({
+            requestId: body.requestId,
+          });
+          assert.ok(payment);
+          assert.equal(await auditors.countDocuments({ _id: payment._id }), 0);
+
+          unavailable = "";
+          assert.equal(
+            (await request<PaymentResult>(owner.cookie, path, body)).status,
+            200,
+          );
+          assert.equal(
+            (await request<PaymentResult>(owner.cookie, path, body)).status,
+            200,
+          );
+          const filter = { "details.paymentId": payment._id.toHexString() };
+          assert.equal(
+            await auditors.countDocuments({
+              action: "payment-recorded",
+              ...filter,
+            }),
+            1,
+          );
+          assert.equal(
+            (await auditors.findOne({ _id: payment._id }))?.details
+              .balanceMinor,
+            4_000,
+          );
+
+          unavailable = "payment-voided";
+          const voidPath = `/payments/${payment._id}/void`;
+          const failedVoid = await post(voidPath, {
+            reason: "Original void reason",
+          });
+          assert.equal(failedVoid.status, 500);
+          await failedVoid.text();
+          assert.equal(
+            await auditors.countDocuments({
+              action: "payment-voided",
+              ...filter,
+            }),
+            0,
+          );
+          unavailable = "";
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const result = await request<ApiErrorResponse>(
+              owner.cookie,
+              voidPath,
+              { reason: "Different retry reason" },
+            );
+            assert.equal(result.body.code, "PAYMENT_ALREADY_VOIDED");
+          }
+          assert.equal(
+            await auditors.countDocuments({
+              action: "payment-voided",
+              ...filter,
+            }),
+            1,
+          );
+          assert.equal(
+            (await auditors.findOne({ action: "payment-voided", ...filter }))
+              ?.details.reason,
+            "Original void reason",
+          );
+        },
+      );
+
+      await t.test(
         "void rechecks erasure after waiting for the member lock",
         async (t) => {
           const userId = new ObjectId();
@@ -653,23 +927,26 @@ test(
             .insertOne({ userId, status: "pending", requestedAt: new Date() });
           const auditing = signal();
           const releaseAudit = signal();
-          const originalInsert = Collection.prototype.insertOne;
+          const originalUpdate = Collection.prototype.updateOne;
           t.mock.method(
             Collection.prototype,
-            "insertOne",
+            "updateOne",
             async function (
               this: Collection,
-              ...args: Parameters<typeof originalInsert>
+              ...args: Parameters<typeof originalUpdate>
             ) {
+              const update = args[1] as {
+                $setOnInsert?: { action?: string; targetId?: string };
+              };
               if (
                 this.collectionName === "audit_logs" &&
-                args[0].action === "payment-voided" &&
-                args[0].targetId === userId.toHexString()
+                update.$setOnInsert?.action === "payment-voided" &&
+                update.$setOnInsert.targetId === userId.toHexString()
               ) {
                 auditing.resolve();
                 await releaseAudit.promise;
               }
-              return originalInsert.apply(this, args);
+              return originalUpdate.apply(this, args);
             },
           );
           const key = subscriptionUserLockKey(userId.toHexString());

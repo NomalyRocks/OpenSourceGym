@@ -1,4 +1,4 @@
-import type { ObjectId } from "mongodb";
+import type { Db, ObjectId } from "mongodb";
 import { db } from "./db.js";
 import type { SessionUser } from "./middleware.js";
 
@@ -13,8 +13,9 @@ export async function logAudit(
   details?: Record<string, unknown>,
   gymId?: string | null,
   recordId?: ObjectId,
+  database: Db = db,
 ): Promise<void> {
-  const audit = db.collection("audit_logs");
+  const audit = database.collection("audit_logs");
   const record = {
     actorId: actor.id,
     actorEmail: actor.email,

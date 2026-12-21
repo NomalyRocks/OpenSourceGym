@@ -181,6 +181,67 @@ test(
       // nothing pending: a no-op that takes no lock
       await settlePendingCredit(new ObjectId());
 
+      const pendingCancellation = async (
+        target: ReturnType<typeof periodOf>,
+        shifted: ReturnType<typeof periodOf>,
+      ) => {
+        const cancellation = {
+          actorId: "system",
+          auditRows: [{ gymId: gate, id: new ObjectId() }],
+          shifts: [
+            {
+              subscriptionId: shifted._id,
+              startsAt: target.startsAt,
+              endsAt: new Date(
+                shifted.endsAt.getTime() -
+                  (target.endsAt.getTime() - target.startsAt.getTime()),
+              ),
+            },
+          ],
+        };
+        await subscriptions.insertMany([{ ...target, cancellation }, shifted]);
+        return cancellation;
+      };
+
+      // An interrupted cancellation can have reached its original start time.
+      const admissionUser = new ObjectId();
+      const revoked = periodOf(admissionUser, -1, 2);
+      const successor = periodOf(admissionUser, 2, 5);
+      const plan = await pendingCancellation(revoked, successor);
+      assert.equal(
+        await checkEntrySubscription(admissionUser.toHexString(), gate),
+        "none",
+      );
+      await settlePendingCredit(admissionUser);
+      assert.equal(
+        await checkEntrySubscription(admissionUser.toHexString(), gate),
+        "ok",
+      );
+      assert.equal(await subscriptions.countDocuments({ _id: revoked._id }), 0);
+      assert.equal(
+        await db
+          .collection("audit_logs")
+          .countDocuments({ _id: plan.auditRows[0]!.id }),
+        1,
+      );
+
+      const nextSaleUser = new ObjectId();
+      await db
+        .collection("user")
+        .insertOne({ _id: nextSaleUser, email: `${nextSaleUser}@example.com` });
+      await pendingCancellation(
+        periodOf(nextSaleUser, 5, 10),
+        periodOf(nextSaleUser, 10, 15),
+      );
+      const newPeriod = await createSequentialSubscription({
+        userId: nextSaleUser,
+        duration: { unit: "day", value: 10 },
+        gymIds: [gymId],
+        note: null,
+        createdBy: "staff",
+      });
+      assert.equal(days(newPeriod.startsAt), 10);
+
       /** An open freeze, as startFreeze writes it. */
       const openFreeze = (userId: ObjectId, startedDays: number) =>
         freezes.insertOne({

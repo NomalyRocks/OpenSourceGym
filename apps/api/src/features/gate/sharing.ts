@@ -43,19 +43,20 @@ export async function isQrBlocked(userId: string): Promise<boolean> {
   return (await redis.exists(QR_BLOCK_KEY(userId))) === 1;
 }
 
-// audit_logs are retained indefinitely (sharing_signals have a 30-day TTL)—
-// sensitive fields such as location go only to the TTL signal record, not audit
-const AUDIT_OMIT_META_KEYS = new Set(["lat", "lng"]);
-
-function redactMetaForAudit(
+// The long-lived audit keeps only these typed measurements and gym references.
+function sharingAuditDetails(
   meta?: Record<string, unknown>,
 ): Record<string, unknown> {
-  if (!meta) return {};
-  const redacted: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(meta)) {
-    if (!AUDIT_OMIT_META_KEYS.has(key)) redacted[key] = value;
+  const details: Record<string, unknown> = {};
+  for (const key of ["distanceM", "speedKmh", "distinctFingerprints"]) {
+    if (typeof meta?.[key] === "number") details[key] = meta[key];
   }
-  return redacted;
+  for (const key of ["fromGymId", "toGymId"]) {
+    if (typeof meta?.[key] === "string" && toObjectId(meta[key])) {
+      details[key] = meta[key];
+    }
+  }
+  return details;
 }
 
 // Records a suspected account-sharing signal; detection signals must never fail
@@ -80,7 +81,7 @@ export async function recordSharingSignal(
       actor.id,
       {
         kind,
-        ...redactMetaForAudit(meta),
+        ...sharingAuditDetails(meta),
       },
       gymId,
     );

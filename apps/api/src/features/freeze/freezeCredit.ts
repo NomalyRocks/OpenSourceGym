@@ -1,12 +1,7 @@
 import type { Collection, Db, ObjectId } from "mongodb";
 import { db } from "../../core/db.js";
 
-/**
- * Persistence of freezes and the (idempotent) application of their credit.
- * Kept free of imports from subscriptions.ts so that subscriptions.ts can
- * settle an unsettled credit before it plans a timeline change, inside its
- * own per-user lock, without a module cycle.
- */
+/** Freeze credit persistence is shared by the freeze and subscription workflows. */
 
 export type FreezeEndReason = "resumed" | "gate-scan" | "max-days";
 
