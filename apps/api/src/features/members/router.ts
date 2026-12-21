@@ -1,3 +1,8 @@
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
+import { SubscriptionLockTimeoutError } from "../../core/redisLock.js";
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import { ObjectId } from "mongodb";
@@ -249,36 +254,42 @@ async function changeUserRole(
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   try {
-    const current = await userCollection().findOne({ _id: targetId });
-    if (!current) return { status: "not-found" };
-    if (current.role === "owner" && role !== "owner") {
-      const owners = await userCollection().countDocuments({ role: "owner" });
-      if (owners <= 1) return { status: "last-owner" };
+    return await withAccountMutation(targetId, async (current) => {
+      if (current.role === "owner" && role !== "owner") {
+        const owners = await userCollection().countDocuments({ role: "owner" });
+        if (owners <= 1) return { status: "last-owner" };
+      }
+      if ((current.role ?? "member") === "member" && role !== "member") {
+        if (
+          await db
+            .collection("deletion_requests")
+            .findOne(
+              { userId: targetId, status: "pending" },
+              { projection: { _id: 1 } },
+            )
+        )
+          return { status: "deletion-pending" };
+        if (current.ban) return { status: "banned" };
+        if (await findOpenFreeze(targetId)) return { status: "frozen" };
+      }
+      // Gym scope only exists for admin/staff, so it is cleared on any change to
+      // member or owner and kept otherwise (the owner re-assigns it explicitly).
+      const previous = await userCollection().findOneAndUpdate(
+        { _id: targetId, erasureRequestId: { $exists: false } },
+        role === "member" || role === "owner"
+          ? { $set: { role }, $unset: { gymIds: "" } }
+          : { $set: { role } },
+      );
+      return previous ? { status: "ok", previous } : { status: "not-found" };
+    });
+  } catch (error) {
+    if (error instanceof AccountUnavailableError) {
+      const current = await userCollection().findOne({ _id: targetId });
+      return { status: current ? "deletion-pending" : "not-found" };
     }
-    // Best-effort: the ban and freeze routes check the role before taking their
-    // locks, so a ban or freeze written concurrently with this check is missed.
-    if ((current.role ?? "member") === "member" && role !== "member") {
-      if (
-        await db
-          .collection("deletion_requests")
-          .findOne(
-            { userId: targetId, status: "pending" },
-            { projection: { _id: 1 } },
-          )
-      )
-        return { status: "deletion-pending" };
-      if (current.ban) return { status: "banned" };
-      if (await findOpenFreeze(targetId)) return { status: "frozen" };
-    }
-    // Gym scope only exists for admin/staff, so it is cleared on any change to
-    // member or owner and kept otherwise (the owner re-assigns it explicitly).
-    const previous = await userCollection().findOneAndUpdate(
-      { _id: targetId },
-      role === "member" || role === "owner"
-        ? { $set: { role }, $unset: { gymIds: "" } }
-        : { $set: { role } },
-    );
-    return previous ? { status: "ok", previous } : { status: "not-found" };
+    if (error instanceof SubscriptionLockTimeoutError)
+      return { status: "busy" };
+    throw error;
   } finally {
     await releaseLock(OWNER_ROLE_LOCK_KEY, token);
   }

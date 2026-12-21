@@ -1,3 +1,8 @@
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
+import { SubscriptionLockTimeoutError } from "../../core/redisLock.js";
 import { randomUUID } from "node:crypto";
 import type { RenewalDueMember } from "@opengym/shared";
 import { ObjectId } from "mongodb";
@@ -41,7 +46,7 @@ interface RenewalReminderFields {
    */
   automatic: boolean;
   sentAt: Date;
-  /** Email of the staff member who sent it manually; null when automatic. */
+  /** Staff ID for manual sends, legacy staff email, or null for automatic sends. */
   sentBy: string | null;
 }
 
@@ -377,14 +382,13 @@ export type ReminderOutcome =
   /** Automatic email already sent for this subscription and threshold. */
   | { status: "already-sent" }
   /** Another send for the same subscription is currently in progress. */
-  | { status: "busy" };
+  | { status: "busy" }
+  | { status: "not-found" };
 
 export interface SendReminderInput {
   userId: ObjectId;
   subscriptionId: ObjectId;
-  endsAt: Date;
-  email: string;
-  firstName: string;
+  gymId: string;
   gymName: string;
   /** Threshold day in an automatic sweep; null for a manual send. */
   thresholdDays: number | null;
@@ -407,49 +411,80 @@ export async function sendRenewalReminder(
   input: SendReminderInput,
   database: Db = db,
 ): Promise<ReminderOutcome> {
-  const key = `og:lock:reminder:${input.subscriptionId.toHexString()}`;
-  const token = randomUUID();
-  // Give up without waiting: a held lock means that send is already handling
-  // this subscription, so queuing provides no benefit.
-  if (!(await acquireLock(key, token, SEND_LOCK_LEASE_MS))) {
-    return { status: "busy" };
-  }
-
   try {
-    const lastSentAt = await findLastReminderAt(input.subscriptionId, database);
-    if (
-      lastSentAt &&
-      input.now.getTime() - lastSentAt.getTime() < REMINDER_COOLDOWN_MS
-    ) {
-      return { status: "cooled-down", lastSentAt };
-    }
+    return await withAccountMutation(
+      input.userId,
+      async (): Promise<ReminderOutcome> => {
+        const key = `og:lock:reminder:${input.subscriptionId.toHexString()}`;
+        const token = randomUUID();
+        // Give up without waiting: a held lock means that send is already handling
+        // this subscription, so queuing provides no benefit.
+        if (!(await acquireLock(key, token, SEND_LOCK_LEASE_MS))) {
+          return { status: "busy" };
+        }
 
-    const days = remainingDays(input.endsAt, input.now);
-    const mail = buildReminderMail({
-      gymName: input.gymName,
-      firstName: input.firstName,
-      endsAt: input.endsAt,
-      remainingDays: days,
-    });
+        try {
+          const target = await findRenewalTarget(
+            input.userId,
+            input.gymId,
+            database,
+          );
+          if (
+            !target ||
+            !target.subscriptionId.equals(input.subscriptionId) ||
+            target.endsAt < input.now
+          ) {
+            return { status: "not-found" };
+          }
+          const lastSentAt = await findLastReminderAt(
+            input.subscriptionId,
+            database,
+          );
+          if (
+            lastSentAt &&
+            input.now.getTime() - lastSentAt.getTime() < REMINDER_COOLDOWN_MS
+          ) {
+            return { status: "cooled-down", lastSentAt };
+          }
 
-    const sentAt = await recordAndSendReminder(
-      {
-        userId: input.userId,
-        subscriptionId: input.subscriptionId,
-        thresholdDays: input.thresholdDays,
-        automatic: input.automatic,
-        sentBy: input.sentBy,
-        sentAt: input.now,
+          const days = remainingDays(target.endsAt, input.now);
+          const mail = buildReminderMail({
+            gymName: input.gymName,
+            firstName: target.firstName,
+            endsAt: target.endsAt,
+            remainingDays: days,
+          });
+
+          const sentAt = await recordAndSendReminder(
+            {
+              userId: input.userId,
+              subscriptionId: input.subscriptionId,
+              thresholdDays: input.thresholdDays,
+              automatic: input.automatic,
+              sentBy: input.sentBy,
+              sentAt: input.now,
+            },
+            { to: target.email, ...mail },
+            database,
+          );
+          return sentAt
+            ? { status: "sent", sentAt }
+            : { status: "already-sent" };
+        } finally {
+          await releaseLock(key, token).catch((err: unknown) => {
+            // The lease releases the lock automatically; a cleanup error must not
+            // obscure the underlying result.
+            console.error("reminder lock could not be released:", err);
+          });
+        }
       },
-      { to: input.email, ...mail },
       database,
     );
-    return sentAt ? { status: "sent", sentAt } : { status: "already-sent" };
-  } finally {
-    await releaseLock(key, token).catch((err: unknown) => {
-      // The lease releases the lock automatically; a cleanup error must not
-      // obscure the underlying result.
-      console.error("reminder lock could not be released:", err);
-    });
+  } catch (error) {
+    if (error instanceof AccountUnavailableError)
+      return { status: "not-found" };
+    if (error instanceof SubscriptionLockTimeoutError)
+      return { status: "busy" };
+    throw error;
   }
 }

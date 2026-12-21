@@ -8,9 +8,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   DeleteObjectCommand,
   ListObjectsV2Command,
+  PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
 import { Collection, ObjectId, type Filter } from "mongodb";
+import sharp from "sharp";
 import type { ErrorRequestHandler } from "express";
 import type { ApiErrorResponse, DeletionRequest, Page } from "@opengym/shared";
 
@@ -75,9 +77,16 @@ test(
       { bodyRouter },
       { deletionRequestRouter },
       { gateUserLifecycleLockKey },
-      { startEntryEventConsumer },
-      { deleteUserProfilePhotoForAccountDeletion },
+      { enqueueEntryEvent, startEntryEventConsumer },
+      { deleteUserProfilePhotoForAccountDeletion, storeUserProfilePhoto },
       { resumeLegacyAccountDeletions },
+      { erasedUsersKey },
+      { reconcilePhoneConflictsAfterUserChange },
+      { sendRenewalReminder },
+      { memberControlsRouter },
+      { gateScanRouter },
+      { sidedGateQrContent },
+      { paymentsRouter },
     ] = await Promise.all([
       import("express"),
       import("../../src/auth/auth.js"),
@@ -94,6 +103,13 @@ test(
       import("../../src/features/gate/eventQueue.js"),
       import("../../src/features/profilePhoto/profilePhoto.js"),
       import("../../src/repairs/resumeLegacyAccountDeletions.js"),
+      import("../../src/core/accountLifecycle.js"),
+      import("../../src/repairs/phoneBackfill.js"),
+      import("../../src/features/reports/renewals.js"),
+      import("../../src/features/members/controlsRouter.js"),
+      import("../../src/features/gate/router.js"),
+      import("../../src/features/gate/gateQr.js"),
+      import("../../src/features/payments/router.js"),
     ]);
 
     const app = express();
@@ -103,8 +119,10 @@ test(
       deletionRequestsRouter,
       membersRouter,
       subscriptionsRouter,
+      memberControlsRouter,
+      paymentsRouter,
     );
-    app.use("/me", bodyRouter, deletionRequestRouter);
+    app.use("/me", bodyRouter, deletionRequestRouter, gateScanRouter);
     const onError: ErrorRequestHandler = (error, _req, res, next) => {
       if (res.headersSent) return next(error);
       res.status(500).json({ message: String(error) });
@@ -125,6 +143,7 @@ test(
     const objects = new Set<string>();
     let pageSize = 500;
     let failKey: string | undefined;
+    let beforePut: ((key: string) => Promise<void>) | undefined;
     const beforeList = new Map<string, () => Promise<void>>();
     t.mock.method(S3Client.prototype, "send", async (command: unknown) => {
       if (command instanceof ListObjectsV2Command) {
@@ -145,6 +164,12 @@ test(
             ? String(offset + pageSize)
             : undefined,
         };
+      }
+      if (command instanceof PutObjectCommand) {
+        const key = command.input.Key!;
+        await beforePut?.(key);
+        objects.add(key);
+        return {};
       }
       if (command instanceof DeleteObjectCommand) {
         const key = command.input.Key!;
@@ -250,11 +275,20 @@ test(
         call(owner.cookie, "POST", `/admin/deletion-requests/${id}/approve`);
       const reject = (id: ObjectId) =>
         call(owner.cookie, "POST", `/admin/deletion-requests/${id}/reject`);
-      const approvalCount = (id: ObjectId) =>
-        audit.countDocuments({
-          action: "account-deletion-approved",
-          "details.deletionRequestId": id.toHexString(),
-        });
+      async function approvalCount(id: ObjectId) {
+        const request = await requests.findOne({ _id: id });
+        const rows = await audit
+          .find({
+            action: "account-deletion-approved",
+            targetId: String(request?.userId),
+          })
+          .toArray();
+        if (rows.length === 1) {
+          assert.ok(rows[0]?._id.equals(id));
+          assert.equal(rows[0]?.details.deletionRequestId, id.toHexString());
+        }
+        return rows.length;
+      }
 
       await t.test(
         "resumes after a mid-erasure failure and removes every member record",
@@ -293,12 +327,47 @@ test(
             phoneE164: "+905390000000",
             users: [{ userId, email }],
           });
+          const customPeriod = await db.collection("subscriptions").insertOne({
+            userId: oid,
+            sale: { packageId: null, packageName: member.name },
+          });
           const payment = await db.collection("payments").insertOne({
+            subscriptionId: customPeriod.insertedId,
+            packageName: member.name,
             userId,
             note: email,
             amountMinor: 100,
             void: { reason: email },
           });
+          await audit.insertMany([
+            {
+              targetId: userId,
+              action: "subscription-created",
+              details: {
+                custom: true,
+                package: member.name,
+                subscriptionId: customPeriod.insertedId.toHexString(),
+              },
+            },
+            {
+              targetId: userId,
+              action: "payment-recorded",
+              details: {
+                packageName: member.name,
+                subscriptionId: customPeriod.insertedId.toHexString(),
+              },
+            },
+          ]);
+          const staffSnapshot = await requests.insertOne({
+            userId: owner.oid,
+            status: "rejected",
+            requestedAt: new Date(),
+            requestedBy: { id: userId, name: member.name },
+          });
+          const otp = `email-verification-otp-${email}`;
+          await db.collection("verification").insertOne({ identifier: otp });
+          await redis.set(`verification:${otp}`, "fixture");
+          await redis.set(`og:otp-attempts:${email}`, "1");
           await events.insertMany([
             {
               ...event("member-entry", userId, member.name),
@@ -421,6 +490,43 @@ test(
             [paid?.userId, paid?.note, paid?.void.reason, paid?.amountMinor],
             [null, null, null, 100],
           );
+          assert.equal(paid?.packageName, "Custom subscription");
+          assert.equal(
+            (await requests.findOne({ _id: staffSnapshot.insertedId }))
+              ?.requestedBy.name,
+            "",
+          );
+          assert.equal(
+            await redis.exists([
+              `verification:${otp}`,
+              `og:otp-attempts:${email}`,
+            ]),
+            0,
+          );
+          assert.equal(
+            await db
+              .collection("verification")
+              .countDocuments({ identifier: otp }),
+            0,
+          );
+          assert.equal(
+            (
+              await audit.findOne({
+                targetId: userId,
+                action: "subscription-created",
+              })
+            )?.details.package,
+            "Custom subscription",
+          );
+          assert.equal(
+            (
+              await audit.findOne({
+                targetId: userId,
+                action: "payment-recorded",
+              })
+            )?.details.packageName,
+            "Custom subscription",
+          );
           const entry = await events.findOne({ deviceId: "member-entry" });
           assert.deepEqual(
             [entry?.userId, entry?.memberName, entry?.staffReason],
@@ -479,13 +585,23 @@ test(
             "pending",
           );
           assert.equal(await approvalCount(id), 1);
-          assert.equal((await approve(id)).status, 200);
+          const retryOwner = await createUser("owner");
+          const result = await call(
+            retryOwner.cookie,
+            "POST",
+            `/admin/deletion-requests/${id}/approve`,
+          );
+          assert.equal(result.status, 200);
+          assert.equal(
+            (await requests.findOne({ _id: id }))?.resolvedBy,
+            owner.id,
+          );
           assert.equal(await approvalCount(id), 1);
         },
       );
 
       await t.test(
-        "partial photo failure leaves a withdrawable request and the account intact",
+        "partial photo failure leaves an irreversible pending request and the account intact",
         async () => {
           const member = await createUser();
           const id = await seedRequest(member);
@@ -515,7 +631,8 @@ test(
             assert.ok(await users.findOne({ _id: member.oid }));
             const pending = await requests.findOne({ _id: id });
             assert.equal(pending?.status, "pending");
-            assert.equal(pending.erasureStartedAt ?? null, null);
+            assert.ok(pending.erasureStartedAt instanceof Date);
+            assert.equal((await reject(id)).body.code, "DELETION_IN_PROGRESS");
             assert.deepEqual(
               listCalls
                 .filter((call) => call.prefix === prefix)
@@ -581,22 +698,22 @@ test(
                 assert.fail("Reject did not reach its decision write"),
               ),
             ]);
-            assert.equal((await approve(id)).status, 200);
+            assert.equal((await approve(id)).status, 503);
           } finally {
             pause.release.resolve();
           }
-          assert.equal((await rejecting).status, 409);
-          assert.equal(await users.findOne({ _id: member.oid }), null);
+          assert.equal((await rejecting).status, 200);
+          assert.ok(await users.findOne({ _id: member.oid }));
           assert.equal(
             (await requests.findOne({ _id: id }))?.status,
-            "approved",
+            "rejected",
           );
           assert.equal(
             await audit.countDocuments({
               action: "account-deletion-rejected",
               targetId: member.id,
             }),
-            0,
+            1,
           );
 
           const other = await createUser();
@@ -615,16 +732,19 @@ test(
                 assert.fail("Approval did not reach photo cleanup"),
               ),
             ]);
-            assert.equal((await reject(otherId)).status, 200);
+            assert.equal(
+              (await reject(otherId)).body.code,
+              "DELETION_IN_PROGRESS",
+            );
           } finally {
             sweep.release.resolve();
             beforeList.delete(prefix);
           }
-          assert.equal((await approving).status, 409);
-          assert.ok(await users.findOne({ _id: other.oid }));
+          assert.equal((await approving).status, 200);
+          assert.equal(await users.findOne({ _id: other.oid }), null);
           assert.equal(
             (await requests.findOne({ _id: otherId }))?.status,
-            "rejected",
+            "approved",
           );
         },
       );
@@ -667,6 +787,64 @@ test(
       );
 
       await t.test(
+        "the role write excludes new deletion requests until it settles",
+        async (sub) => {
+          const member = await createUser();
+          const pause = pausePoint();
+          const update = Collection.prototype.findOneAndUpdate;
+          sub.mock.method(
+            Collection.prototype,
+            "findOneAndUpdate",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof update>
+            ) {
+              const [, operation] = args;
+              if (
+                this.collectionName === "user" &&
+                !Array.isArray(operation) &&
+                operation.$set?.role === "staff"
+              ) {
+                pause.reached.resolve();
+                await pause.release.promise;
+              }
+              return update.apply(this, args);
+            },
+          );
+          const promotion = call(
+            owner.cookie,
+            "POST",
+            `/admin/users/${member.id}/role`,
+            { role: "staff" },
+          );
+          try {
+            await Promise.race([
+              pause.reached.promise,
+              promotion.then(() => assert.fail("Role write was not reached")),
+            ]);
+            await redis.del(gateUserLifecycleLockKey(member.id));
+            assert.equal(
+              (await call(member.cookie, "POST", "/me/deletion-request")).body
+                .code,
+              "SUBSCRIPTION_BUSY",
+            );
+          } finally {
+            pause.release.resolve();
+          }
+          assert.equal((await promotion).status, 200);
+          assert.equal(
+            (await call(member.cookie, "POST", "/me/deletion-request")).body
+              .code,
+            "DELETION_MEMBER_ONLY",
+          );
+          assert.equal(
+            await requests.countDocuments({ userId: member.oid }),
+            0,
+          );
+        },
+      );
+
+      await t.test(
         "withdrawal returns not pending once erasure is started",
         async () => {
           const member = await createUser();
@@ -699,32 +877,28 @@ test(
           const member = await createUser();
           const id = await seedRequest(member);
           const pause = pausePoint();
-          const update = Collection.prototype.updateOne;
+          const insert = Collection.prototype.insertOne;
           sub.mock.method(
             Collection.prototype,
-            "updateOne",
+            "insertOne",
             async function (
               this: Collection,
-              ...args: Parameters<typeof update>
+              ...args: Parameters<typeof insert>
             ) {
-              const result = await update.apply(this, args);
-              const [, operation] = args;
               if (
-                this.collectionName === "user" &&
-                !Array.isArray(operation) &&
-                operation.$set?.weightKg === 81
+                this.collectionName === "weight_history" &&
+                args[0].userId === member.id
               ) {
                 pause.reached.resolve();
                 await pause.release.promise;
               }
-              return result;
+              return insert.apply(this, args);
             },
           );
 
           const writing = call(member.cookie, "PATCH", "/me/body-metrics", {
             weightKg: 81,
           });
-          let approving: ReturnType<typeof approve> | undefined;
           try {
             await Promise.race([
               pause.reached.promise,
@@ -734,12 +908,17 @@ test(
               await redis.exists(gateUserLifecycleLockKey(member.id)),
               1,
             );
-            approving = approve(id);
+            await redis.del(gateUserLifecycleLockKey(member.id));
+            const approval = await approve(id);
+            assert.equal(approval.body.code, "SUBSCRIPTION_BUSY");
+            assert.ok(
+              (await users.findOne({ _id: member.oid }))?.lifecycleOperation,
+            );
           } finally {
             pause.release.resolve();
           }
-          assert.equal((await writing).status, 200);
-          assert.equal((await approving).status, 200);
+          assert.equal((await writing).status, 429);
+          assert.equal((await approve(id)).status, 200);
           assert.equal(
             await db
               .collection("weight_history")
@@ -757,30 +936,27 @@ test(
       );
 
       await t.test(
-        "sale re-checks the user after a racing erasure",
+        "a sale holds its durable registration through the insert",
         async (sub) => {
           const member = await createUser();
           const id = await seedRequest(member);
           const saleReady = pausePoint();
-          const find = Collection.prototype.findOne;
+          const insert = Collection.prototype.insertOne;
           sub.mock.method(
             Collection.prototype,
-            "findOne",
+            "insertOne",
             async function (
               this: Collection,
-              ...args: Parameters<typeof find>
+              ...args: Parameters<typeof insert>
             ) {
-              const result = await find.apply(this, args);
               if (
-                this.collectionName === "user" &&
-                result &&
-                member.oid.equals((result as { _id: ObjectId })._id) &&
-                !args[1]
+                this.collectionName === "subscriptions" &&
+                member.oid.equals(args[0].userId)
               ) {
                 saleReady.reached.resolve();
                 await saleReady.release.promise;
               }
-              return result;
+              return insert.apply(this, args);
             },
           );
           const selling = call(owner.cookie, "POST", "/admin/subscriptions", {
@@ -796,83 +972,20 @@ test(
               saleReady.reached.promise,
               selling.then(() => assert.fail("Sale did not read its target")),
             ]);
-            assert.equal((await approve(id)).status, 200);
+            await redis.del(gateUserLifecycleLockKey(member.id));
+            assert.equal((await approve(id)).body.code, "SUBSCRIPTION_BUSY");
           } finally {
             saleReady.release.resolve();
           }
           const result = await selling;
-          assert.equal(result.status, 404);
-          assert.equal(result.body.code, "USER_NOT_FOUND");
+          assert.equal(result.status, 200);
+          assert.equal((await approve(id)).status, 200);
           assert.equal(
             await db
               .collection("subscriptions")
               .countDocuments({ userId: member.oid }),
             0,
           );
-        },
-      );
-
-      await t.test(
-        "post-insert existence check retries without reinserting the event",
-        async (sub) => {
-          const member = await createUser();
-          const insert = Collection.prototype.insertOne;
-          const find = Collection.prototype.findOne;
-          let failCheck = false;
-          sub.mock.method(
-            Collection.prototype,
-            "insertOne",
-            async function (
-              this: Collection,
-              ...args: Parameters<typeof insert>
-            ) {
-              const result = await insert.apply(this, args);
-              if (
-                this.collectionName === "entry_events" &&
-                args[0].deviceId === "post-check"
-              ) {
-                await users.deleteOne({ _id: member.oid });
-                failCheck = true;
-              }
-              return result;
-            },
-          );
-          sub.mock.method(
-            Collection.prototype,
-            "findOne",
-            function (this: Collection, ...args: Parameters<typeof find>) {
-              if (
-                failCheck &&
-                this.collectionName === "user" &&
-                member.oid.equals(
-                  (args[0] as Filter<{ _id: ObjectId }> | undefined)?._id as
-                    ObjectId | undefined,
-                )
-              ) {
-                failCheck = false;
-                throw new Error("Injected post-insert check failure");
-              }
-              return find.apply(this, args);
-            },
-          );
-          await redis.lPush(
-            queue,
-            JSON.stringify(event("post-check", member.id)),
-          );
-          const consumer = await startEntryEventConsumer();
-          try {
-            const row = await until(
-              () => events.findOne({ deviceId: "post-check" }),
-              (row) => row?.userId === null,
-            );
-            assert.equal(row?.memberName, null);
-            assert.equal(
-              await events.countDocuments({ deviceId: "post-check" }),
-              1,
-            );
-          } finally {
-            await consumer.stop();
-          }
         },
       );
 
@@ -891,7 +1004,11 @@ test(
           ]);
           await redis.rPush(dead, [JSON.stringify(failed), other]);
           assert.equal((await approve(id)).status, 200);
-          const anonymized = { userId: null, memberName: null };
+          const anonymized = {
+            userId: null,
+            memberName: null,
+            staffReason: null,
+          };
           const pending = await redis.lRange(queue, 0, -1);
           assert.equal(pending[0], other);
           assert.deepEqual(JSON.parse(pending[1]!), { ...live, ...anonymized });
@@ -904,11 +1021,19 @@ test(
           assert.equal(deadRows[1], other);
           await redis.rPop(queue);
 
-          // The event can arrive after the erasure sweep (for example from an exit).
-          await redis.lPush(
-            queue,
-            JSON.stringify(event("late-member", member.id)),
+          const late = event("late-member", member.id);
+          enqueueEntryEvent({
+            ...late,
+            at: new Date(late.at),
+            direction: "out",
+            distanceM: 25,
+          });
+          const published = await until(
+            () => redis.lIndex(queue, 0),
+            (raw) => raw?.includes("late-member") ?? false,
           );
+          assert.equal(JSON.parse(published!).memberName, null);
+          assert.equal(JSON.parse(published!).distanceM, null);
           await db.command({
             collMod: "entry_events",
             validator: { deviceId: { $ne: "bad-event" } },
@@ -932,10 +1057,9 @@ test(
               () => redis.lRange(dead, 0, -1),
               (rows) => rows.length === 3,
             );
-            assert.deepEqual(JSON.parse(messages[0]!), {
-              ...invalid,
-              ...anonymized,
-            });
+            const { eventId, ...deadEvent } = JSON.parse(messages[0]!);
+            assert.match(eventId, /^[0-9a-f]{24}$/);
+            assert.deepEqual(deadEvent, { ...invalid, ...anonymized });
           } finally {
             await consumer.stop();
             await redis.del(lifecycleKey);
@@ -945,7 +1069,7 @@ test(
       );
 
       await t.test(
-        "dead-letter fallback preserves member identity during a Mongo outage",
+        "dead-letter fallback redacts identity when the account lookup fails",
         async (sub) => {
           const member = await createUser();
           const queued = event("database-outage", member.id, member.name);
@@ -994,15 +1118,17 @@ test(
                 value !== null &&
                 JSON.parse(value).deviceId === queued.deviceId,
             );
-            assert.deepEqual(JSON.parse(raw!), queued);
-            assert.equal(attemptedIds.length, 2);
-            assert.match(attemptedIds[0]!, /^[0-9a-f]{24}$/);
-            assert.equal(attemptedIds[1], attemptedIds[0]);
-            assert.equal(
-              failedReads,
-              4,
-              "Three pre-insert checks and the fallback check failed",
-            );
+            const { eventId, ...deadEvent } = JSON.parse(raw!);
+            assert.deepEqual(deadEvent, {
+              ...queued,
+              userId: null,
+              memberName: null,
+              autoExitedGymId: null,
+              staffReason: null,
+            });
+            assert.equal(attemptedIds.length, 5);
+            assert.ok(attemptedIds.every((id) => id === eventId));
+            assert.equal(failedReads, 1);
             assert.equal(
               await events.countDocuments({ deviceId: queued.deviceId }),
               0,
@@ -1014,7 +1140,566 @@ test(
       );
 
       await t.test(
-        "startup repair reopens both legacy cases and skips a duplicate pending request",
+        "auth publishes the updated user and preserves session references until cache cleanup succeeds",
+        async (sub) => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          const headers = new Headers({ cookie: member.cookie });
+          const current = await auth.api.getSession({ headers });
+          assert.ok(current);
+          const token = current.session.token;
+          const pause = pausePoint();
+          const evalScript = redis.eval.bind(redis);
+          sub.mock.method(
+            redis,
+            "eval",
+            async (...args: Parameters<typeof evalScript>) => {
+              if (
+                args[1]?.keys?.[0] === token &&
+                args[1]?.keys?.[1] === erasedUsersKey
+              ) {
+                pause.reached.resolve();
+                await pause.release.promise;
+              }
+              return evalScript(...args);
+            },
+          );
+          const updating = auth.api.updateUser({
+            headers,
+            body: { name: "Updated deletion fixture" },
+          });
+          try {
+            await Promise.race([
+              pause.reached.promise,
+              updating.then(() =>
+                assert.fail("Auth cache publication was not reached"),
+              ),
+            ]);
+            await redis.del(gateUserLifecycleLockKey(member.id));
+            assert.equal((await approve(id)).body.code, "SUBSCRIPTION_BUSY");
+          } finally {
+            pause.release.resolve();
+          }
+          await updating;
+          const cached = JSON.parse((await redis.get(token))!);
+          assert.equal(cached.user.name, "Updated deletion fixture");
+
+          const del = redis.del.bind(redis);
+          let fail = true;
+          sub.mock.method(
+            redis,
+            "del",
+            async (...args: Parameters<typeof del>) => {
+              if (fail && Array.isArray(args[0]) && args[0].includes(token)) {
+                fail = false;
+                throw new Error("Injected session cache failure");
+              }
+              return del(...args);
+            },
+          );
+          assert.equal((await approve(id)).status, 500);
+          assert.ok(await redis.get(token));
+          assert.ok(await db.collection("session").findOne({ token }));
+          assert.equal((await approve(id)).status, 200);
+          assert.equal(await redis.get(token), null);
+          assert.equal(await db.collection("session").findOne({ token }), null);
+          assert.equal(await auth.api.getSession({ headers }), null);
+        },
+      );
+
+      await t.test(
+        "request creation keeps both self-service and staff snapshots behind the claim",
+        async () => {
+          const member = await createUser();
+          const pending = await seedRequest(member);
+          const key = `profile-photos/${member.id}/temporary.jpg`;
+          objects.add(key);
+          failKey = key;
+          try {
+            assert.equal(
+              (await approve(pending)).body.code,
+              "DELETION_CLEANUP_FAILED",
+            );
+            assert.equal(
+              (await call(member.cookie, "POST", "/me/deletion-request"))
+                .status,
+              401,
+            );
+            assert.equal(
+              (
+                await call(
+                  owner.cookie,
+                  "POST",
+                  `/admin/users/${member.id}/deletion-request`,
+                  {
+                    reason: "A request with an administrative reason",
+                  },
+                )
+              ).status,
+              404,
+            );
+            assert.equal(
+              await requests.countDocuments({ userId: member.oid }),
+              1,
+            );
+            assert.equal(
+              await audit.countDocuments({
+                targetId: member.id,
+                action: "account-deletion-requested",
+              }),
+              0,
+            );
+          } finally {
+            failKey = undefined;
+            objects.delete(key);
+          }
+          assert.equal((await approve(pending)).status, 200);
+        },
+      );
+
+      await t.test(
+        "payment and freeze writes stay registered until their inserts settle",
+        async (sub) => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          const period = await db.collection("subscriptions").insertOne({
+            userId: member.oid,
+            gymIds: [gymId],
+            startsAt: new Date(Date.now() - 60000),
+            endsAt: new Date(Date.now() + 86400000),
+            sale: {
+              packageId: null,
+              packageName: member.name,
+              priceMinor: 1000,
+              currency: "TRY",
+            },
+          });
+          await db.collection<{ _id: string }>("settings").updateOne(
+            { _id: "chain" },
+            {
+              $set: {
+                freeze: {
+                  enabled: true,
+                  memberSelfService: true,
+                  maxPerYear: 3,
+                  maxDays: 5,
+                },
+              },
+            },
+            { upsert: true },
+          );
+          const insert = Collection.prototype.insertOne;
+          const pauses = new Map([
+            ["payments", pausePoint()],
+            ["subscription_freezes", pausePoint()],
+          ]);
+          sub.mock.method(
+            Collection.prototype,
+            "insertOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof insert>
+            ) {
+              const pause = pauses.get(this.collectionName);
+              if (pause) {
+                pause.reached.resolve();
+                await pause.release.promise;
+              }
+              return insert.apply(this, args);
+            },
+          );
+          const submissions = [
+            {
+              collection: "payments",
+              submit: () =>
+                call(
+                  owner.cookie,
+                  "POST",
+                  `/admin/subscriptions/${period.insertedId}/payments`,
+                  {
+                    gymId: gymId.toHexString(),
+                    amountMinor: 100,
+                    method: "cash",
+                    requestId: randomUUID(),
+                  },
+                ),
+            },
+            {
+              collection: "subscription_freezes",
+              submit: () =>
+                call(owner.cookie, "POST", `/admin/users/${member.id}/freeze`),
+            },
+          ];
+          for (const { collection, submit } of submissions) {
+            const pause = pauses.get(collection)!;
+            const request = submit();
+            try {
+              await Promise.race([
+                pause.reached.promise,
+                request.then(() => assert.fail(`No insert in ${collection}`)),
+              ]);
+              await redis.del(gateUserLifecycleLockKey(member.id));
+              assert.equal((await approve(id)).body.code, "SUBSCRIPTION_BUSY");
+            } finally {
+              pause.release.resolve();
+            }
+            assert.equal((await request).status, 200);
+          }
+          const paymentBefore = await db
+            .collection("payments")
+            .findOne({ subscriptionId: period.insertedId });
+          assert.ok(paymentBefore);
+          const auditPause = pausePoint();
+          sub.mock.method(
+            Collection.prototype,
+            "insertOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof insert>
+            ) {
+              if (
+                this.collectionName === "audit_logs" &&
+                args[0].action === "payment-voided"
+              ) {
+                auditPause.reached.resolve();
+                await auditPause.release.promise;
+              }
+              return insert.apply(this, args);
+            },
+          );
+          const voiding = call(
+            owner.cookie,
+            "POST",
+            `/admin/payments/${paymentBefore._id}/void`,
+            { reason: "Fixture correction" },
+          );
+          try {
+            await Promise.race([
+              auditPause.reached.promise,
+              voiding.then(() => assert.fail("Void audit was not reached")),
+            ]);
+            await redis.del(gateUserLifecycleLockKey(member.id));
+            assert.equal((await approve(id)).body.code, "SUBSCRIPTION_BUSY");
+          } finally {
+            auditPause.release.resolve();
+          }
+          assert.equal((await voiding).status, 200);
+          assert.equal((await approve(id)).status, 200);
+          assert.equal(
+            await db
+              .collection("subscription_freezes")
+              .countDocuments({ userId: member.oid }),
+            0,
+          );
+          const payment = await db
+            .collection("payments")
+            .findOne({ subscriptionId: period.insertedId });
+          assert.equal(payment?.userId, null);
+          assert.equal(payment?.packageName, "Custom subscription");
+          assert.equal(payment?.void.reason, null);
+          assert.equal(
+            (
+              await audit.findOne({
+                targetId: member.id,
+                action: "payment-voided",
+              })
+            )?.details.reason,
+            undefined,
+          );
+        },
+      );
+
+      await t.test(
+        "a retained ban audit stays inside the member operation",
+        async (sub) => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          const pause = pausePoint();
+          const insert = Collection.prototype.insertOne;
+          sub.mock.method(
+            Collection.prototype,
+            "insertOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof insert>
+            ) {
+              if (
+                this.collectionName === "audit_logs" &&
+                args[0].action === "member-banned" &&
+                args[0].targetId === member.id
+              ) {
+                pause.reached.resolve();
+                await pause.release.promise;
+              }
+              return insert.apply(this, args);
+            },
+          );
+          const banning = call(
+            owner.cookie,
+            "POST",
+            `/admin/users/${member.id}/ban`,
+            { reason: "Fixture ban reason" },
+          );
+          try {
+            await Promise.race([
+              pause.reached.promise,
+              banning.then(() => assert.fail("Ban audit was not reached")),
+            ]);
+            assert.equal((await approve(id)).body.code, "SUBSCRIPTION_BUSY");
+          } finally {
+            pause.release.resolve();
+          }
+          assert.equal((await banning).status, 200);
+          assert.equal((await approve(id)).status, 200);
+          assert.deepEqual(
+            (
+              await audit.findOne({
+                targetId: member.id,
+                action: "member-banned",
+              })
+            )?.details,
+            {},
+          );
+        },
+      );
+
+      await t.test(
+        "a reminder rechecks the member and period before recording",
+        async () => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          const now = new Date();
+          const period = await db.collection("subscriptions").insertOne({
+            userId: member.oid,
+            gymIds: [gymId],
+            startsAt: now,
+            endsAt: new Date(now.getTime() + 86400000),
+          });
+          assert.equal((await approve(id)).status, 200);
+          assert.deepEqual(
+            await sendRenewalReminder({
+              userId: member.oid,
+              subscriptionId: period.insertedId,
+              gymId: gymId.toHexString(),
+              gymName: "Deletion gym",
+              thresholdDays: 2,
+              automatic: true,
+              sentBy: null,
+              now,
+            }),
+            { status: "not-found" },
+          );
+          assert.equal(
+            await db
+              .collection("renewal_reminders")
+              .countDocuments({ userId: member.oid }),
+            0,
+          );
+        },
+      );
+
+      await t.test(
+        "QR entry observes the claim and QR exit still reaches passage checks",
+        async () => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          await users.updateOne(
+            { _id: member.oid },
+            { $set: { erasureRequestId: id } },
+          );
+          const device = await db.collection("devices").insertOne({
+            name: "Fixture gate",
+            gymId: gymId.toHexString(),
+            direction: "both",
+          });
+          const deviceId = device.insertedId.toHexString();
+          const entry = await call(member.cookie, "POST", "/me/gate-scan", {
+            qr: sidedGateQrContent(deviceId, "in"),
+          });
+          const exit = await call(member.cookie, "POST", "/me/gate-scan", {
+            qr: sidedGateQrContent(deviceId, "out"),
+          });
+          assert.equal(entry.body.code, "AUTH_REQUIRED");
+          assert.equal(exit.body.code, "NOT_INSIDE");
+        },
+      );
+
+      await t.test(
+        "phone conflict reconciliation keeps concurrent removals and normalizes the survivor",
+        async () => {
+          const [first, second, survivor] = await Promise.all([
+            createUser(),
+            createUser(),
+            createUser(),
+          ]);
+          assert.ok(first && second && survivor);
+          const phoneE164 = "+905391000000";
+          const conflicts = db.collection<{
+            _id: string;
+            phoneE164: string;
+            active: boolean;
+            users: Array<{ userId: string; email: string }>;
+          }>("phone_identity_conflicts");
+          await conflicts.insertOne({
+            _id: phoneE164,
+            phoneE164,
+            active: true,
+            users: [first, second, survivor].map((member) => ({
+              userId: member.id,
+              email: member.email,
+            })),
+          });
+          await users.updateOne(
+            { _id: survivor.oid },
+            { $set: { phone: phoneE164 }, $unset: { phoneE164: "" } },
+          );
+          await Promise.all([
+            reconcilePhoneConflictsAfterUserChange(first.id),
+            reconcilePhoneConflictsAfterUserChange(second.id),
+          ]);
+          assert.equal(await conflicts.findOne({ _id: phoneE164 }), null);
+          assert.equal(
+            (await users.findOne({ _id: survivor.oid }))?.phoneE164,
+            phoneE164,
+          );
+        },
+      );
+
+      await t.test(
+        "a photo upload with an unknown outcome keeps erasure pending until the object is reconciled",
+        async () => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          let putKey = "";
+          beforePut = async (key) => {
+            putKey = key;
+            throw new Error("Injected lost PUT response");
+          };
+          const input = await sharp({
+            create: {
+              width: 16,
+              height: 16,
+              channels: 3,
+              background: "#cccccc",
+            },
+          })
+            .jpeg()
+            .toBuffer();
+          try {
+            await assert.rejects(
+              storeUserProfilePhoto(member.id, input, "image/jpeg"),
+              /lost PUT response/,
+            );
+            assert.ok(
+              await db
+                .collection<{ _id: string }>("profile_photo_uploads")
+                .findOne({ _id: putKey }),
+            );
+            assert.equal(
+              (await approve(id)).body.code,
+              "DELETION_CLEANUP_FAILED",
+            );
+            assert.ok((await requests.findOne({ _id: id }))?.erasureStartedAt);
+            objects.add(putKey);
+            assert.equal((await approve(id)).status, 200);
+            assert.ok(!objects.has(putKey));
+            assert.equal(
+              await db
+                .collection("profile_photo_uploads")
+                .countDocuments({ userId: member.id }),
+              0,
+            );
+          } finally {
+            beforePut = undefined;
+            objects.delete(putKey);
+          }
+        },
+      );
+
+      await t.test(
+        "scrubbing spans batches while retaining unrelated event order",
+        async () => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          await redis.del([queue, dead]);
+          const backlog = Array.from({ length: 330 }, (_, index) =>
+            event(String(index), index % 2 ? owner.id : member.id),
+          );
+          await redis.rPush(
+            queue,
+            backlog.map((row) => JSON.stringify(row)),
+          );
+          assert.equal((await approve(id)).status, 200);
+          const rows = (await redis.lRange(queue, 0, -1)).map((raw) =>
+            JSON.parse(raw),
+          );
+          assert.equal(rows.length, backlog.length);
+          for (const [index, row] of rows.entries()) {
+            assert.equal(row.deviceId, String(index));
+            assert.equal(row.userId, index % 2 ? owner.id : null);
+          }
+          await redis.del(queue);
+        },
+      );
+
+      await t.test(
+        "pending status takes precedence and an interrupted rejection audit can be retried",
+        async (sub) => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          await requests.updateOne(
+            { _id: id },
+            { $set: { requestedAt: new Date(0) } },
+          );
+          await requests.insertOne({
+            userId: member.oid,
+            status: "rejected",
+            requestedAt: new Date(),
+          });
+          const state = await call<{ status: string }>(
+            member.cookie,
+            "GET",
+            "/me/deletion-request",
+          );
+          assert.equal(state.body.status, "pending");
+
+          const update = Collection.prototype.updateOne;
+          let failed = false;
+          sub.mock.method(
+            Collection.prototype,
+            "updateOne",
+            function (this: Collection, ...args: Parameters<typeof update>) {
+              const [, operation] = args;
+              if (
+                !failed &&
+                this.collectionName === "audit_logs" &&
+                !Array.isArray(operation) &&
+                operation.$setOnInsert?.action === "account-deletion-rejected"
+              ) {
+                failed = true;
+                throw new Error("Injected rejection audit failure");
+              }
+              return update.apply(this, args);
+            },
+          );
+          assert.equal((await reject(id)).status, 500);
+          assert.ok(
+            (await requests.findOne({ _id: id }))?.rejectionAuditPending,
+          );
+          assert.equal((await reject(id)).status, 200);
+          assert.equal((await audit.findOne({ _id: id }))?.actorId, owner.id);
+          assert.equal(
+            await audit.countDocuments({
+              targetId: member.id,
+              action: "account-deletion-rejected",
+            }),
+            1,
+          );
+        },
+      );
+
+      await t.test(
+        "startup repair reopens cleared approvals and transfers cleanup to a pending request",
         async () => {
           const intact = await createUser();
           const duplicate = await createUser();
@@ -1033,6 +1718,19 @@ test(
             { ...legacy, userId: duplicate.oid },
             { ...legacy, userId: new ObjectId(), email: null },
           ]);
+          await db
+            .collection<{ _id: string }>("migration_markers")
+            .insertOne({ _id: "resume-legacy-account-deletions" });
+          const clearedId = fixtures.insertedIds[3]!;
+          const legacyCleared = await requests.findOne({ _id: clearedId });
+          assert.ok(legacyCleared);
+          await audit.insertOne({
+            action: "account-deletion-approved",
+            targetId: String(legacyCleared.userId),
+            actorId: owner.id,
+            actorEmail: owner.email,
+            at: resolvedAt,
+          });
           await resumeLegacyAccountDeletions();
           for (const [index, started] of [null, resolvedAt].entries()) {
             const row = await requests.findOne({
@@ -1047,19 +1745,23 @@ test(
             (await requests.findOne({ _id: pending }))?.status,
             "pending",
           );
-          for (const index of [2, 3]) {
-            assert.equal(
-              (await requests.findOne({ _id: fixtures.insertedIds[index] }))
-                ?.status,
-              "approved",
-            );
-          }
-          await requests.deleteOne({ _id: pending });
-          await resumeLegacyAccountDeletions();
+          const transferred = await requests.findOne({
+            _id: fixtures.insertedIds[2],
+          });
+          assert.ok(transferred?.legacyCleanupTransferredTo.equals(pending));
           assert.equal(
-            (await requests.findOne({ _id: fixtures.insertedIds[2] }))?.status,
-            "approved",
+            (await reject(pending)).body.code,
+            "DELETION_IN_PROGRESS",
           );
+          assert.equal(
+            (await requests.findOne({ _id: fixtures.insertedIds[3] }))?.status,
+            "pending",
+          );
+          await resumeLegacyAccountDeletions();
+          assert.equal((await approve(pending)).status, 200);
+          assert.equal(await approvalCount(pending), 1);
+          assert.equal((await approve(clearedId)).status, 200);
+          assert.equal(await approvalCount(clearedId), 1);
         },
       );
     } finally {
@@ -1070,12 +1772,17 @@ test(
       try {
         if (redis.isReady) {
           for (const userId of createdUserIds) await revokeUserSessions(userId);
+          if (createdUserIds.length)
+            await redis.sRem(erasedUsersKey, createdUserIds);
           await redis.del([
             queue,
             dead,
+            `${queue}:scrubbing`,
+            `${dead}:scrubbing`,
             ...signupKeys,
             `og:inside:${gymId}`,
             ...createdUserIds.map((id) => `og:rl:body-metrics:${id}`),
+            ...createdUserIds.map((id) => `og:rl:profile-photo:${id}`),
           ]);
         }
         await db.dropDatabase();

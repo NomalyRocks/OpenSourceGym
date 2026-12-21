@@ -212,16 +212,23 @@ gymReportsRouter.post(
     const outcome = await sendRenewalReminder({
       userId: target.userId,
       subscriptionId: target.subscriptionId,
-      endsAt: target.endsAt,
-      email: target.email,
-      firstName: target.firstName,
+      gymId,
       gymName: req.gym.name.trim() || "OpenGym",
       thresholdDays: null,
       automatic: false,
-      sentBy: req.user.email,
+      sentBy: req.user.id,
       now,
     });
 
+    if (outcome.status === "not-found") {
+      sendApiError(
+        res,
+        404,
+        "NO_UPCOMING_RENEWAL",
+        "This member has no upcoming subscription to remind about.",
+      );
+      return;
+    }
     // "busy" and "already-sent" mean the same to the client: no email was sent
     // now because this subscription was handled moments ago.
     if (outcome.status !== "sent") {

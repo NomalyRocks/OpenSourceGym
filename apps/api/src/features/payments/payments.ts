@@ -153,6 +153,7 @@ export async function recordPayment(
         note: input.note,
         recordedBy: input.recordedBy,
         packageName: sale.packageName,
+        packageId: sale.packageId,
         requestId: input.requestId,
         void: null,
       };
@@ -306,19 +307,31 @@ export async function toPayments(
 
 /**
  * Account deletion: detaches a member's payments from the person. Amount,
- * currency, method, gym, date, recorder and package snapshot stay so past cash
- * reports keep adding up; the member link and free text go. One pipeline update
- * per row, so a row is never half anonymised.
+ * currency, method, gym, date, recorder and catalog name remain for cash reports.
+ * The member link and free text are cleared in the same update.
  */
 export async function anonymisePaymentsForUser(
   userId: string,
   database: Db = db,
+  customSaleIds: readonly string[] = [],
 ): Promise<number> {
   const result = await paymentCollection(database).updateMany({ userId }, [
     {
       $set: {
         userId: null,
         note: null,
+        packageName: {
+          $cond: [
+            {
+              $or: [
+                { $eq: [{ $type: "$packageId" }, "null"] },
+                { $in: [{ $toString: "$subscriptionId" }, customSaleIds] },
+              ],
+            },
+            "Custom subscription",
+            "$packageName",
+          ],
+        },
         void: {
           $cond: [
             { $eq: [{ $ifNull: ["$void", null] }, null] },

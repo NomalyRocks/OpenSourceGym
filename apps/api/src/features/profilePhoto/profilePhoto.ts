@@ -1,3 +1,7 @@
+import {
+  mongoWriteOutcomeUnknown,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
 import { randomUUID } from "node:crypto";
 import {
   DeleteObjectCommand,
@@ -7,7 +11,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { ObjectId } from "mongodb";
 import sharp from "sharp";
-import { userCollection } from "../../core/db.js";
+import { db, userCollection } from "../../core/db.js";
 import { env } from "../../core/env.js";
 import { redis } from "../../core/redis.js";
 import {
@@ -44,6 +48,13 @@ interface R2Config {
 }
 
 let r2Client: S3Client | null = null;
+let r2UploadClient: S3Client | null = null;
+
+function profilePhotoUploadIntents() {
+  return db.collection<{ _id: string; userId: string; confirmed: boolean }>(
+    "profile_photo_uploads",
+  );
+}
 
 function getR2Config(): R2Config {
   const { accountId, accessKeyId, secretAccessKey, bucketName, publicBaseUrl } =
@@ -81,16 +92,20 @@ function getR2Config(): R2Config {
   };
 }
 
-function getR2Client(config: R2Config): S3Client {
-  r2Client ??= new S3Client({
+function getR2Client(config: R2Config, uploading = false): S3Client {
+  const options = {
     region: "auto",
     endpoint: `https://${config.accountId}.r2.cloudflarestorage.com`,
     credentials: {
       accessKeyId: config.accessKeyId,
       secretAccessKey: config.secretAccessKey,
     },
-  });
-  return r2Client;
+  };
+  if (uploading) {
+    // One PUT per intent makes an observed object sufficient to settle it.
+    return (r2UploadClient ??= new S3Client({ ...options, maxAttempts: 1 }));
+  }
+  return (r2Client ??= new S3Client(options));
 }
 
 export function assertProductionProfilePhotoConfig(): void {
@@ -180,7 +195,7 @@ export async function processProfilePhoto(
 
 async function putProfilePhotoObject(key: string, body: Buffer): Promise<void> {
   const config = getR2Config();
-  await getR2Client(config).send(
+  await getR2Client(config, true).send(
     new PutObjectCommand({
       Bucket: config.bucketName,
       Key: key,
@@ -240,90 +255,99 @@ export async function storeUserProfilePhoto(
   contentType: string,
 ): Promise<string> {
   getR2Config();
-  await enforceProfilePhotoRateLimit(userId);
-  const processed = await processProfilePhoto(input, contentType);
-
-  return withProfilePhotoLock(userId, async (assertOwned) => {
-    const users = userCollection();
-    const objectId = new ObjectId(userId);
-    const user = await users.findOne(
-      { _id: objectId },
-      { projection: { profilePhotoKey: 1 } },
-    );
-    if (!user) throw new Error("User not found.");
-
-    const existingKey = user.profilePhotoKey ?? null;
-    // A REPLACEMENT GETS A NEW KEY. Overwriting the object in place left the URL
-    // unchanged, so anyone who had ever seen it — the bucket serves it publicly,
-    // with no signature and no expiry — kept a working link to whatever the
-    // member uploaded next. The `?v=` timestamp is a cache-buster, not access
-    // control: the bare key still resolves.
-    const key = profilePhotoObjectKey(userId);
-    const updatedAt = new Date();
-    await assertOwned();
-    await putProfilePhotoObject(key, processed);
-
-    try {
-      await assertOwned();
-      const result = await users.updateOne(
+  return withAccountMutation(userId, async () => {
+    await enforceProfilePhotoRateLimit(userId);
+    const processed = await processProfilePhoto(input, contentType);
+    return withProfilePhotoLock(userId, async (assertOwned) => {
+      const users = userCollection();
+      const objectId = new ObjectId(userId);
+      const user = await users.findOne(
         { _id: objectId },
-        { $set: { profilePhotoKey: key, profilePhotoUpdatedAt: updatedAt } },
+        { projection: { profilePhotoKey: 1 } },
       );
-      if (result.matchedCount !== 1) throw new Error("User not found.");
-    } catch (error) {
-      // The row still points at the old object, so the new one is now an orphan.
+      if (!user) throw new Error("User not found.");
+
+      const existingKey = user.profilePhotoKey ?? null;
+      // A REPLACEMENT GETS A NEW KEY. Overwriting the object in place left the URL
+      // unchanged, so anyone who had ever seen it — the bucket serves it publicly,
+      // with no signature and no expiry — kept a working link to whatever the
+      // member uploaded next. The `?v=` timestamp is a cache-buster, not access
+      // control: the bare key still resolves.
+      const key = profilePhotoObjectKey(userId);
+      const updatedAt = new Date();
+      await assertOwned();
+      const intents = profilePhotoUploadIntents();
+      await intents.insertOne({ _id: key, userId, confirmed: false });
+      await putProfilePhotoObject(key, processed);
+      await intents.updateOne({ _id: key }, { $set: { confirmed: true } });
+
       try {
-        await deleteProfilePhotoObject(key);
-      } catch (rollbackError) {
-        console.error(
-          "New profile photo rollback deletion failed",
-          rollbackError,
+        await assertOwned();
+        const result = await users.updateOne(
+          { _id: objectId },
+          { $set: { profilePhotoKey: key, profilePhotoUpdatedAt: updatedAt } },
         );
-      }
-      throw error;
-    }
-
-    // Only after the row commits: deleting first would leave the member with a
-    // broken photo if the write failed. A failure here costs an orphaned object,
-    // never a broken profile, so it is logged rather than surfaced.
-    if (existingKey && existingKey !== key) {
-      try {
-        await deleteProfilePhotoObject(existingKey);
+        if (result.matchedCount !== 1) throw new Error("User not found.");
       } catch (error) {
-        console.error("Previous profile photo deletion failed", error);
+        if (mongoWriteOutcomeUnknown(error)) throw error;
+        // The row still points at the old object, so the new one is now an orphan.
+        try {
+          await deleteProfilePhotoObject(key);
+          await intents.deleteOne({ _id: key });
+        } catch (rollbackError) {
+          console.error(
+            "New profile photo rollback deletion failed",
+            rollbackError,
+          );
+        }
+        throw error;
       }
-    }
 
-    return buildProfilePhotoUrl(key, updatedAt)!;
+      // Only after the row commits: deleting first would leave the member with a
+      // broken photo if the write failed. A failure here costs an orphaned object,
+      // never a broken profile, so it is logged rather than surfaced.
+      if (existingKey && existingKey !== key) {
+        try {
+          await deleteProfilePhotoObject(existingKey);
+        } catch (error) {
+          console.error("Previous profile photo deletion failed", error);
+        }
+      }
+
+      await intents.deleteOne({ _id: key });
+      return buildProfilePhotoUrl(key, updatedAt)!;
+    });
   });
 }
 
 export async function removeUserProfilePhoto(userId: string): Promise<void> {
-  await withProfilePhotoLock(userId, async () => {
-    const users = userCollection();
-    const objectId = new ObjectId(userId);
-    const user = await users.findOne(
-      { _id: objectId },
-      { projection: { profilePhotoKey: 1 } },
-    );
-    if (!user?.profilePhotoKey) return;
+  await withAccountMutation(userId, () =>
+    withProfilePhotoLock(userId, async () => {
+      const users = userCollection();
+      const objectId = new ObjectId(userId);
+      const user = await users.findOne(
+        { _id: objectId },
+        { projection: { profilePhotoKey: 1 } },
+      );
+      if (!user?.profilePhotoKey) return;
 
-    // DELIBERATELY THE OPPOSITE ORDER from storeUserProfilePhoto, which deletes
-    // only after the row commits. There the risk being avoided is a member left
-    // with a broken photo; here the whole point of the operation is that the
-    // object stops being served, and the bucket is public with no signature and
-    // no expiry. Unsetting first and then failing to delete would report success
-    // while leaving the photo permanently retrievable by anyone who has the URL.
-    // The residual failure mode is the mild one: a delete that succeeds and an
-    // update that throws leaves the row pointing at a key that 404s, which the
-    // next retry of this same call repairs.
-    await deleteProfilePhotoObject(user.profilePhotoKey);
-    const result = await users.updateOne(
-      { _id: objectId },
-      { $unset: { profilePhotoKey: "", profilePhotoUpdatedAt: "" } },
-    );
-    if (result.matchedCount !== 1) throw new Error("User not found.");
-  });
+      // DELIBERATELY THE OPPOSITE ORDER from storeUserProfilePhoto, which deletes
+      // only after the row commits. There the risk being avoided is a member left
+      // with a broken photo; here the whole point of the operation is that the
+      // object stops being served, and the bucket is public with no signature and
+      // no expiry. Unsetting first and then failing to delete would report success
+      // while leaving the photo permanently retrievable by anyone who has the URL.
+      // The residual failure mode is the mild one: a delete that succeeds and an
+      // update that throws leaves the row pointing at a key that 404s, which the
+      // next retry of this same call repairs.
+      await deleteProfilePhotoObject(user.profilePhotoKey);
+      const result = await users.updateOne(
+        { _id: objectId },
+        { $unset: { profilePhotoKey: "", profilePhotoUpdatedAt: "" } },
+      );
+      if (result.matchedCount !== 1) throw new Error("User not found.");
+    }),
+  );
 }
 
 export async function deleteUserProfilePhotoForAccountDeletion(
@@ -338,7 +362,14 @@ export async function deleteUserProfilePhotoForAccountDeletion(
       { _id: new ObjectId(userId) },
       { projection: { profilePhotoKey: 1 } },
     );
-    if (!user?.profilePhotoKey && !Object.values(env.r2).some(Boolean)) return;
+    const intents = profilePhotoUploadIntents();
+    const outstanding = await intents.find({ userId }).toArray();
+    if (
+      !outstanding.length &&
+      !user?.profilePhotoKey &&
+      !Object.values(env.r2).some(Boolean)
+    )
+      return;
 
     const config = getR2Config();
     const client = getR2Client(config);
@@ -369,9 +400,25 @@ export async function deleteUserProfilePhotoForAccountDeletion(
       }
     } while (token);
 
+    let unresolved = false;
+    for (const intent of outstanding) {
+      if (!intent.confirmed && !keys.has(intent._id)) {
+        unresolved = true;
+        continue;
+      }
+      await intents.updateOne(
+        { _id: intent._id },
+        { $set: { confirmed: true } },
+      );
+      keys.add(intent._id);
+    }
+
     for (const key of keys) {
       await assertOwned();
       await deleteProfilePhotoObject(key);
+      await intents.deleteOne({ _id: key, confirmed: true });
     }
+    if (unresolved)
+      throw new Error("A profile photo upload has not been reconciled.");
   });
 }

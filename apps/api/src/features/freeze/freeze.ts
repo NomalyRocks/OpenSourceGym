@@ -1,3 +1,7 @@
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
 import type {
@@ -396,7 +400,10 @@ export async function finishInterruptedCredits(): Promise<number> {
       );
       finished += 1;
     } catch (error) {
-      if (!(error instanceof SubscriptionLockTimeoutError)) {
+      if (!(
+        error instanceof SubscriptionLockTimeoutError ||
+        error instanceof AccountUnavailableError
+      )) {
         console.error("freeze credit recovery failed:", error);
       }
     }
@@ -431,33 +438,38 @@ export async function reapExpiredFreezes(now = new Date()): Promise<number> {
   let ended = 0;
   for (const row of due) {
     try {
-      const result = await endFreeze(row.userId, {
-        reason: "max-days",
-        endedBy: null,
-      });
-      if (result.status === "ended") {
-        ended += 1;
-        try {
-          await logMemberAudit(
-            REAPER_ACTOR,
-            "subscription-unfrozen",
-            row.userId,
-            {
-              freezeId: result.freeze._id.toHexString(),
-              startedAt: result.freeze.startedAt.toISOString(),
-              endedAt: result.freeze.endedAt?.toISOString() ?? null,
-              creditedMs: result.creditedMs,
-              reason: "max-days",
-            },
-          );
-        } catch (error) {
-          // The freeze is already credited; a missing row must not stop the sweep.
-          console.error("freeze reap audit failed:", error);
+      await withAccountMutation(row.userId, async () => {
+        const result = await endFreeze(row.userId, {
+          reason: "max-days",
+          endedBy: null,
+        });
+        if (result.status === "ended") {
+          ended += 1;
+          try {
+            await logMemberAudit(
+              REAPER_ACTOR,
+              "subscription-unfrozen",
+              row.userId,
+              {
+                freezeId: result.freeze._id.toHexString(),
+                startedAt: result.freeze.startedAt.toISOString(),
+                endedAt: result.freeze.endedAt?.toISOString() ?? null,
+                creditedMs: result.creditedMs,
+                reason: "max-days",
+              },
+            );
+          } catch (error) {
+            // The freeze is already credited; a missing row must not stop the sweep.
+            console.error("freeze reap audit failed:", error);
+          }
         }
-      }
+      });
     } catch (error) {
       // A busy member is retried on the next sweep; other members must not wait.
-      if (!(error instanceof SubscriptionLockTimeoutError)) {
+      if (!(
+        error instanceof SubscriptionLockTimeoutError ||
+        error instanceof AccountUnavailableError
+      )) {
         console.error("freeze reap failed:", error);
       }
     }

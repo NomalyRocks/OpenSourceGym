@@ -48,6 +48,10 @@ export interface UserDocument {
   gymIds?: string[];
   mustChangePassword?: boolean;
   twoFactorEnabled?: boolean;
+  /** A non-expiring write registration and the durable account erasure claim. */
+  lifecycleOperation?: string;
+  lifecycleEventWrites?: string[];
+  erasureRequestId?: ObjectId;
   profilePhotoKey?: string;
   profilePhotoUpdatedAt?: Date;
   createdAt?: Date;

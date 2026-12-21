@@ -167,9 +167,7 @@ async function sweepGym(
         {
           userId: row._id,
           subscriptionId: row.subscriptionId,
-          endsAt: row.endsAt,
-          email,
-          firstName: row.user?.firstName ?? "",
+          gymId: gym._id.toHexString(),
           gymName,
           thresholdDays: threshold,
           automatic: true,
@@ -180,7 +178,7 @@ async function sweepGym(
       );
       if (outcome.status === "sent") report.sent++;
       else if (outcome.status === "already-sent") report.alreadySent++;
-      else report.cooledDown++;
+      else if (outcome.status !== "not-found") report.cooledDown++;
     } catch (err) {
       // One failed send must not stop the sweep; because its record is rolled
       // back, the next run retries it.

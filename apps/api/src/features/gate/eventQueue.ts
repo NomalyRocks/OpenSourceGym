@@ -6,30 +6,96 @@ import {
   toObjectId,
   userCollection,
 } from "../../core/db.js";
+import {
+  AccountUnavailableError,
+  erasedUsersKey,
+  withAccountEventWrite,
+} from "../../core/accountLifecycle.js";
 import { redis } from "../../core/redis.js";
 
 const QUEUE_KEY = "og:entry-events";
 const DEAD_LETTER_KEY = "og:entry-events:dead";
+const scrubKey = (key: string) => `${key}:scrubbing`;
+const SCRUB_BATCH_SIZE = 128;
 
-// Redis runs this script without interleaving pushes or pops, so each
-// replacement keeps its original position and malformed payloads are untouched.
-const SCRUB_QUEUED_EVENTS = `
-for _, key in ipairs(KEYS) do
-  for i, raw in ipairs(redis.call('lrange', key, 0, -1)) do
-    local ok, event = pcall(cjson.decode, raw)
-    if ok and type(event) == 'table' and event.userId == ARGV[1] then
-      event.userId = cjson.null
-      event.memberName = cjson.null
-      redis.call('lset', key, i - 1, cjson.encode(event))
-    end
+const REDACT_EVENT = `
+local function redact(raw, erased)
+  local ok, event = pcall(cjson.decode, raw)
+  if ok and type(event) == 'table' and type(event.userId) == 'string'
+      and redis.call('sismember', erased, event.userId) == 1 then
+    event.userId = cjson.null
+    event.memberName = cjson.null
+    event.distanceM = cjson.null
+    event.autoExitedGymId = nil
+    event.staffReason = cjson.null
+    return cjson.encode(event)
   end
+  return raw
 end
 `;
 
+const PUSH_EVENT =
+  REDACT_EVENT +
+  `
+return redis.call('lpush', KEYS[1], redact(ARGV[1], KEYS[2]))
+`;
+
+const BEGIN_SCRUB = `
+if redis.call('exists', KEYS[3], KEYS[4]) > 0 then return 0 end
+for i = 1, 2 do
+  if redis.call('exists', KEYS[i]) == 1 then
+    redis.call('rename', KEYS[i], KEYS[i + 2])
+  end
+end
+return 1
+`;
+
+const SCRUB_BATCH =
+  REDACT_EVENT +
+  `
+local batch = redis.call('lpop', KEYS[2], tonumber(ARGV[1]))
+if batch then
+  for _, raw in ipairs(batch) do
+    redis.call('rpush', KEYS[1], redact(raw, KEYS[3]))
+  end
+end
+return redis.call('exists', KEYS[2])
+`;
+
+const POP_EVENT =
+  REDACT_EVENT +
+  `
+local raw = redis.call('rpop', KEYS[2]) or redis.call('rpop', KEYS[1])
+if raw then return redact(raw, KEYS[3]) end
+`;
+
+async function drainScrub(key: string): Promise<void> {
+  const keys = [key, scrubKey(key), erasedUsersKey];
+  const args = [String(SCRUB_BATCH_SIZE)];
+  while (await redis.eval(SCRUB_BATCH, { keys, arguments: args })) {
+    // Each batch releases Redis so producers and passage can continue.
+  }
+}
+
 export async function scrubQueuedEntryEvents(userId: string): Promise<void> {
-  await redis.eval(SCRUB_QUEUED_EVENTS, {
-    keys: [QUEUE_KEY, DEAD_LETTER_KEY],
-    arguments: [userId],
+  await redis.sAdd(erasedUsersKey, userId);
+  const keys = [
+    QUEUE_KEY,
+    DEAD_LETTER_KEY,
+    scrubKey(QUEUE_KEY),
+    scrubKey(DEAD_LETTER_KEY),
+  ];
+  for (;;) {
+    const started = await redis.eval(BEGIN_SCRUB, { keys });
+    await Promise.all([drainScrub(QUEUE_KEY), drainScrub(DEAD_LETTER_KEY)]);
+    if (started) return;
+  }
+}
+
+function pushEvent(key: string, event: QueuedEvent): Promise<unknown> {
+  return redis.eval(PUSH_EVENT, {
+    keys: [key, erasedUsersKey],
+    arguments: [JSON.stringify(event)],
   });
 }
 
@@ -64,35 +130,25 @@ export interface EntryEventInput {
 
 // Pushes a turnstile event to the Redis queue (fire-and-forget)—does not delay the API response
 export function enqueueEntryEvent(ev: EntryEventInput): void {
-  const serialized = JSON.stringify({
+  void pushEvent(QUEUE_KEY, {
     ...ev,
-    source: "qr",
-    actorId: null,
-    actorName: null,
-    staffReason: null,
+    eventId: new ObjectId().toHexString(),
     at: ev.at.toISOString(),
-  });
-  redis.lPush(QUEUE_KEY, serialized).catch(console.error);
+  }).catch(console.error);
 }
 
-type QueuedEvent = Omit<EntryEventInput, "at"> & { at: string };
+type QueuedEvent = Omit<EntryEventInput, "at"> & {
+  at: string;
+  eventId?: string;
+};
 
-const anonymousMember = { userId: null, memberName: null };
-
-async function userExists(userId: ObjectId): Promise<boolean> {
-  return Boolean(
-    await userCollection().findOne({ _id: userId }, { projection: { _id: 1 } }),
-  );
-}
-
-async function anonymizeDeletedMember(
-  event: QueuedEvent,
-  userId: ObjectId | null,
-): Promise<QueuedEvent> {
-  return userId && !(await userExists(userId))
-    ? { ...event, ...anonymousMember }
-    : event;
-}
+const anonymousMember = {
+  userId: null,
+  memberName: null,
+  distanceM: null,
+  autoExitedGymId: null,
+  staffReason: null,
+};
 
 const RETRY_DELAY_MS = 1000;
 /** An event moves to the dead-letter list after this many attempts. */
@@ -133,11 +189,13 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
       // Guard the ENTIRE loop: brPop rejects when the connection drops, and an
       // unhandled promise would crash the entire API process in Node.
       try {
-        const result = await consumer.brPop(QUEUE_KEY, 5);
-        if (!result) {
+        const raw = await consumer.eval(POP_EVENT, {
+          keys: [QUEUE_KEY, scrubKey(QUEUE_KEY), erasedUsersKey],
+        });
+        if (typeof raw !== "string") {
+          await wait(100);
           continue;
         }
-        const raw = result.element;
 
         let parsed: QueuedEvent;
         try {
@@ -164,61 +222,70 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
   // An event that cannot be persisted must not return to the queue head forever:
   // one bad record would stop the entire turnstile event stream.
   async function writeEvent(queued: QueuedEvent): Promise<void> {
-    const id = new ObjectId();
-    const userId = queued.userId ? toObjectId(queued.userId) : null;
+    const { eventId, ...original } = queued;
+    const id = (eventId && toObjectId(eventId)) || new ObjectId();
+    const userId = original.userId ? toObjectId(original.userId) : null;
     const events = db.collection("entry_events");
-    let event = queued;
-    let inserted = false;
-
-    for (let attempt = 1; ; attempt++) {
+    let event = original;
+    const insert = async () => {
       try {
-        if (!inserted) {
-          event = await anonymizeDeletedMember(event, userId);
-          try {
-            await events.insertOne({
-              ...event,
-              _id: id,
-              at: new Date(event.at),
-            });
-          } catch (error) {
-            // A previous attempt may have committed before its response was lost.
-            if (!isDuplicateKeyError(error)) throw error;
-          }
-          inserted = true;
-        }
-        // Erasure deletes the user before scrubbing events. This covers an
-        // insert that lands after its sweep has already passed.
-        if (userId && !(await userExists(userId))) {
-          await events.updateOne({ _id: id }, { $set: anonymousMember });
+        await events.insertOne({
+          source: "qr",
+          actorId: null,
+          actorName: null,
+          staffReason: null,
+          ...event,
+          _id: id,
+          at: new Date(event.at),
+        });
+      } catch (error) {
+        if (!isDuplicateKeyError(error)) throw error;
+      }
+    };
+    let anonymous = !userId;
+    for (let attempt = 1; attempt <= MAX_WRITE_ATTEMPTS; attempt++) {
+      try {
+        if (anonymous || !userId) {
+          await insert();
+        } else {
+          await withAccountEventWrite(userId, id, insert);
         }
         return;
       } catch (error) {
+        if (error instanceof AccountUnavailableError) {
+          anonymous = true;
+          event = { ...original, ...anonymousMember };
+          continue;
+        }
         console.error("Entry event persistence failed; retrying:", error);
-        if (stopping || (!inserted && attempt >= MAX_WRITE_ATTEMPTS)) break;
-        await wait(RETRY_DELAY_MS);
+        if (stopping) break;
+        if (attempt < MAX_WRITE_ATTEMPTS) await wait(RETRY_DELAY_MS);
       }
     }
 
-    // A failed post-insert check must never queue a second copy of the row.
-    if (inserted) return;
-    try {
-      event = await anonymizeDeletedMember(event, userId);
-    } catch (error) {
-      // Unavailable storage does not establish that the account was deleted.
-      console.error("Entry event fallback could not check the member:", error);
+    if (userId && !anonymous) {
+      try {
+        anonymous = !(await userCollection().findOne(
+          { _id: userId },
+          { projection: { _id: 1 } },
+        ));
+      } catch {
+        // Account state could not be established.
+        anonymous = true;
+      }
     }
     if (!stopping) console.error("Entry event moved to the dead-letter list");
-    await redis.lPush(
-      stopping ? QUEUE_KEY : DEAD_LETTER_KEY,
-      JSON.stringify(event),
-    );
+    await pushEvent(stopping ? QUEUE_KEY : DEAD_LETTER_KEY, {
+      ...event,
+      ...(anonymous ? anonymousMember : {}),
+      eventId: id.toHexString(),
+    });
   }
 
   return {
     async stop() {
       stopping = true;
-      // QUIT can sit behind BRPOP. Disconnect so a stopped consumer cannot
-      // take the next event while waiting to shut down.
+      // Disconnect so a stopped consumer cannot take another queued event.
       if (consumer.isOpen) consumer.destroy();
       await Promise.race([loop, wait(2000)]);
     },

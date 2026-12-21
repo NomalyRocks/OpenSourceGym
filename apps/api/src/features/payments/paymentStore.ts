@@ -22,6 +22,8 @@ export interface PaymentFields {
   recordedBy: string;
   /** Package name snapshot; survives deletion of the period */
   packageName: string;
+  /** Null for a custom sale; omitted on older payment rows. */
+  packageId?: ObjectId | null;
   /** Client UUID, unique */
   requestId: string;
   void: { at: Date; by: string; reason: string | null } | null;

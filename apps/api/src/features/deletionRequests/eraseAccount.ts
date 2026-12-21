@@ -1,5 +1,9 @@
 import type { ObjectId } from "mongodb";
-import { revokeUserSessions } from "../../auth/sessions.js";
+import { erasedUsersKey } from "../../core/accountLifecycle.js";
+import {
+  clearEmailVerification,
+  revokeUserSessions,
+} from "../../auth/sessions.js";
 import { logAudit } from "../../core/audit.js";
 import { db, userCollection, weightHistoryCollection } from "../../core/db.js";
 import type { SessionUser } from "../../core/middleware.js";
@@ -64,57 +68,127 @@ export async function eraseAccount(
           };
           if (!(await requests.findOne(pending))) return "resolved";
           const users = userCollection();
-          const user = await users.findOne(
-            { _id: targetId },
-            { projection: { role: 1 } },
-          );
-          if (user && (user.role ?? "member") !== "member")
-            return "member-only";
-
-          await assertOwned();
-          await revokeUserSessions(userId);
-          if (!(await sweepPhotos(userId))) return "photo-failed";
-
-          await assertOwned();
-          const started = await requests.updateOne(pending, [
-            {
-              $set: {
-                erasureStartedAt: { $ifNull: ["$erasureStartedAt", "$$NOW"] },
-              },
-            },
-          ]);
-          if (!started.matchedCount) return "resolved";
-
-          await assertOwned();
-          // Delete the user first so late writers can recognize a deleted account.
-          const deleted = await users.deleteOne({
-            _id: targetId,
+          const memberRole = {
             $or: [
-              { role: "member" },
-              { role: { $type: "null" } },
+              { role: "member" as const },
+              { role: { $type: "null" as const } },
               { role: { $exists: false } },
             ],
-          });
-          if (
-            !deleted.deletedCount &&
-            (await users.findOne({ _id: targetId }))
-          ) {
-            await assertOwned();
-            await requests.updateOne(pending, {
-              $unset: { erasureStartedAt: "" },
-            });
-            return "member-only";
+          };
+          await assertOwned();
+          const user = await users.findOneAndUpdate(
+            {
+              _id: targetId,
+              $and: [
+                memberRole,
+                {
+                  $or: [
+                    { erasureRequestId: { $exists: false } },
+                    { erasureRequestId: requestId },
+                  ],
+                },
+              ],
+              lifecycleOperation: { $exists: false },
+              "lifecycleEventWrites.0": { $exists: false },
+            },
+            { $set: { erasureRequestId: requestId } },
+            { returnDocument: "after" },
+          );
+          if (!user) {
+            const current = await users.findOne({ _id: targetId });
+            if (current && (current.role ?? "member") !== "member")
+              return "member-only";
+            if (current) return "busy";
           }
 
-          // An upload may have started between the first sweep and the user delete.
+          const emails = new Set<string>(
+            (await requests.distinct("email", { userId: targetId })).filter(
+              (email): email is string =>
+                typeof email === "string" && email !== "",
+            ),
+          );
+          if (user?.email) emails.add(user.email);
+          const started = await requests.findOneAndUpdate(
+            pending,
+            [
+              {
+                $set: {
+                  erasureStartedAt: { $ifNull: ["$erasureStartedAt", "$$NOW"] },
+                  erasureEmails: {
+                    $setUnion: [
+                      { $ifNull: ["$erasureEmails", []] },
+                      { $literal: [...emails] },
+                    ],
+                  },
+                },
+              },
+            ],
+            { returnDocument: "after" },
+          );
+          if (!started) {
+            await users.updateOne(
+              { _id: targetId, erasureRequestId: requestId },
+              { $unset: { erasureRequestId: "" } },
+            );
+            return "resolved";
+          }
+
+          if (!(await sweepPhotos(userId))) return "photo-failed";
+
+          await assertOwned();
+          for (const email of started.erasureEmails as string[]) {
+            await clearEmailVerification(email, targetId);
+          }
+          await redis.sAdd(erasedUsersKey, userId);
+          await revokeUserSessions(userId);
+          await assertOwned();
+          const deleted = await users.deleteOne({
+            _id: targetId,
+            erasureRequestId: requestId,
+            ...memberRole,
+          });
+          if (!deleted.deletedCount) {
+            const remaining = await users.findOne(
+              { _id: targetId },
+              { projection: { role: 1 } },
+            );
+            if (remaining)
+              return (remaining.role ?? "member") === "member"
+                ? "busy"
+                : "member-only";
+          }
+          await revokeUserSessions(userId);
+          for (const email of started.erasureEmails as string[]) {
+            await clearEmailVerification(email, targetId);
+          }
+
           if (!(await sweepPhotos(userId))) return "photo-failed";
           await assertOwned();
-          await eraseRelatedData(targetId, userId, requestId);
+          await eraseRelatedData(
+            targetId,
+            userId,
+            requestId,
+            started.erasureEmails as string[],
+          );
 
           // The request's ObjectId gives the audit upsert a unique key across retries.
           await assertOwned();
+          const auditCollection = db.collection("audit_logs");
+          const legacyAudit = await auditCollection.findOne(
+            {
+              action: "account-deletion-approved",
+              targetId: userId,
+              "details.deletionRequestId": { $exists: false },
+            },
+            { sort: { at: 1, _id: 1 } },
+          );
           await logAudit(
-            actor,
+            legacyAudit
+              ? {
+                  id: String(legacyAudit.actorId),
+                  email: legacyAudit.actorEmail ?? null,
+                }
+              : actor,
             "account-deletion-approved",
             userId,
             {
@@ -124,14 +198,24 @@ export async function eraseAccount(
             requestId,
           );
 
+          if (legacyAudit) {
+            await auditCollection.deleteMany({
+              action: "account-deletion-approved",
+              targetId: userId,
+              "details.deletionRequestId": { $exists: false },
+            });
+          }
+          const audit = await auditCollection.findOne({ _id: requestId });
+          if (!audit) throw new Error("Approval audit could not be read.");
           await assertOwned();
           const finalized = await requests.updateOne(pending, {
             $set: {
               ...clearedRequestFields,
               status: "approved",
               resolvedAt: new Date(),
-              resolvedBy: actor.id,
+              resolvedBy: audit.actorId,
             },
+            $unset: { erasureEmails: "" },
           });
           if (!finalized.matchedCount) return "resolved";
         },
@@ -147,10 +231,10 @@ async function eraseRelatedData(
   targetId: ObjectId,
   userId: string,
   requestId: ObjectId,
+  emails: string[],
 ): Promise<void> {
   for (const collection of [
     "account",
-    "subscriptions",
     "subscription_freezes",
     "twoFactor",
     "renewal_reminders",
@@ -158,6 +242,9 @@ async function eraseRelatedData(
   ]) {
     await db.collection(collection).deleteMany({ userId: targetId });
   }
+  await db
+    .collection("renewal_reminders")
+    .updateMany({ sentBy: { $in: emails } }, { $set: { sentBy: null } });
   await weightHistoryCollection().deleteMany({ userId });
   await redis.del([
     QR_LOC_KEY(userId),
@@ -176,15 +263,60 @@ async function eraseRelatedData(
   );
   await events.updateMany(
     { userId },
-    { $set: { userId: null, memberName: null } },
+    {
+      $set: {
+        userId: null,
+        memberName: null,
+        distanceM: null,
+        autoExitedGymId: null,
+      },
+    },
   );
   await events.updateMany({ actorId: userId }, { $set: { actorName: null } });
   await scrubQueuedEntryEvents(userId);
 
   // Retain anonymous financial records so cash reports continue to add up.
-  await anonymisePaymentsForUser(userId);
-
+  const customSales = await db.collection("subscriptions").distinct("_id", {
+    userId: targetId,
+    "sale.packageId": { $type: "null" },
+  });
   const audit = db.collection("audit_logs");
+  const customSaleIds = new Set(customSales.map((id) => id.toString()));
+  const customAudits = await audit
+    .find({
+      targetId: userId,
+      action: "subscription-created",
+      $or: [
+        { "details.custom": true },
+        { "details.packageId": { $type: "null" } },
+      ],
+    })
+    .toArray();
+  for (const row of customAudits) {
+    if (typeof row.details?.subscriptionId === "string") {
+      customSaleIds.add(row.details.subscriptionId);
+    }
+  }
+  await anonymisePaymentsForUser(userId, db, [...customSaleIds]);
+  if (customAudits.length) {
+    await audit.updateMany(
+      { _id: { $in: customAudits.map((row) => row._id) } },
+      { $set: { "details.package": "Custom subscription" } },
+    );
+  }
+  await audit.updateMany(
+    {
+      targetId: userId,
+      action: "payment-recorded",
+      $or: [
+        { "details.subscriptionId": { $in: [...customSaleIds] } },
+        { "details.custom": true },
+      ],
+    },
+    { $set: { "details.packageName": "Custom subscription" } },
+  );
+  await db.collection("subscriptions").deleteMany({ userId: targetId });
+
   await audit.updateMany({ actorId: userId }, { $set: { actorEmail: null } });
   await audit.updateMany(
     {
@@ -215,5 +347,24 @@ async function eraseRelatedData(
       { userId: targetId, _id: { $ne: requestId } },
       { $set: clearedRequestFields },
     );
+  await db
+    .collection("deletion_requests")
+    .updateMany(
+      { "requestedBy.id": userId },
+      { $set: { "requestedBy.name": "" } },
+    );
+  await audit.updateMany(
+    {
+      targetId: userId,
+      action: {
+        $in: [
+          "subscription-frozen",
+          "subscription-unfrozen",
+          "subscription-gyms-updated",
+        ],
+      },
+    },
+    { $set: { details: null } },
+  );
   await reconcilePhoneConflictsAfterUserChange(userId);
 }

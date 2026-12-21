@@ -185,6 +185,8 @@ export async function ensureIndexes(database: Db = db): Promise<void> {
     requestedAt: -1,
     _id: -1,
   });
+  await ensureIndex(database, "profile_photo_uploads", { userId: 1 });
+
   // To find a user's latest deletion request.
   await ensureIndex(database, "deletion_requests", {
     userId: 1,

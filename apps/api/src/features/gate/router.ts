@@ -2,7 +2,12 @@ import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
 import type { DeviceMode, GateRejectCode } from "@opengym/shared";
-import { db } from "../../core/db.js";
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
+import { SubscriptionLockTimeoutError } from "../../core/redisLock.js";
+import { db, type UserDocument } from "../../core/db.js";
 import { sendApiError } from "../../core/apiError.js";
 import { authed, requireRole } from "../../core/middleware.js";
 import { verifyGateQr } from "./gateQr.js";
@@ -17,7 +22,7 @@ import {
   recordLocationDrift,
 } from "./checks.js";
 
-import { passGate } from "./pass.js";
+import { passGate, type PassingUser } from "./pass.js";
 
 /** `POST /api/me/gate-scan`, mounted by `meRouter`. */
 export const gateScanRouter: Router = Router();
@@ -159,42 +164,90 @@ gateScanRouter.post(
       return;
     }
 
-    const result = await passGate({
-      user: req.user,
-      gym,
-      deviceId,
-      deviceName,
-      direction,
-      distanceM: scanDistanceM,
-      record: enqueueEntryEvent,
-      beforeSubscription: async () => {
-        if (mocked === true) {
-          await recordSharingSignal(
-            req.user,
-            "mock-location",
-            { lat, lng },
-            gymId,
-          );
-          if (direction === "in")
-            return {
-              code: "MOCK_LOCATION",
-              message:
-                "Mock location detected. Disable location-spoofing apps and try again.",
-            };
-        }
-        return null;
-      },
-      beforePassage: async () => {
-        if (typeof lat === "number" && typeof lng === "number")
-          await recordLocationDrift(req, lat, lng, gymId);
-        return direction === "in" && geofence.reject
-          ? {
-              code: geofence.reject,
-              message: GEOFENCE_MESSAGES[geofence.reject],
-            }
-          : null;
-      },
+    const passage = (user: PassingUser) =>
+      passGate({
+        user,
+        gym,
+        deviceId,
+        deviceName,
+        direction,
+        distanceM: scanDistanceM,
+        record: enqueueEntryEvent,
+        beforeSubscription:
+          direction === "in"
+            ? async () => {
+                if (mocked === true) {
+                  await recordSharingSignal(
+                    user,
+                    "mock-location",
+                    { lat, lng },
+                    gymId,
+                  );
+                  return {
+                    code: "MOCK_LOCATION",
+                    message:
+                      "Mock location detected. Disable location-spoofing apps and try again.",
+                  };
+                }
+                return null;
+              }
+            : undefined,
+        beforePassage:
+          direction === "in"
+            ? async () => {
+                if (typeof lat === "number" && typeof lng === "number")
+                  await recordLocationDrift(
+                    user,
+                    {
+                      fingerprintHeader: req.header("x-device-fingerprint"),
+                      sessionToken: req.sessionToken,
+                    },
+                    lat,
+                    lng,
+                    gymId,
+                  );
+                return geofence.reject
+                  ? {
+                      code: geofence.reject,
+                      message: GEOFENCE_MESSAGES[geofence.reject],
+                    }
+                  : null;
+              }
+            : undefined,
+      });
+    const livePassingUser = (live: UserDocument): PassingUser => ({
+      id: req.user.id,
+      email: live.email,
+      name: live.name,
+      role: live.role ?? "member",
+      gymIds: live.gymIds ?? [],
+      ban: live.ban
+        ? { reason: live.ban.reason, bannedAt: live.ban.bannedAt.toISOString() }
+        : null,
     });
+    let result: Awaited<ReturnType<typeof passage>>;
+    try {
+      result =
+        direction === "out"
+          ? await passage(req.user)
+          : await withAccountMutation(req.user.id, (live) =>
+              passage(livePassingUser(live)),
+            );
+    } catch (error) {
+      if (error instanceof AccountUnavailableError) {
+        sendApiError(res, 401, "AUTH_REQUIRED", "Account is no longer active.");
+        return;
+      }
+      if (error instanceof SubscriptionLockTimeoutError) {
+        deny(
+          "RATE_LIMITED",
+          "A member operation is in progress. Please retry.",
+          429,
+        );
+        return;
+      }
+      throw error;
+    }
     if (result.ok) res.json(result.body);
     else
       sendApiError(

@@ -342,6 +342,7 @@ const tr = {
   "Freezes per member per year": "Üye başına yıllık dondurma",
   "Longest freeze credited (days)": "Geri eklenen en uzun dondurma (gün)",
   "Requested by {{name}}": "Talep eden: {{name}}",
+  "Requested by staff": "Personel tarafından talep edildi",
   "Requested by the member": "Talep eden: üye",
   "Reason: {{reason}}": "Neden: {{reason}}",
   "Cancel period": "Dönemi iptal et",
@@ -484,8 +485,8 @@ const tr = {
     "Hesap silme işlemi zaten devam ediyor.",
   "Resolve the member's deletion request before changing their role.":
     "Üyenin rolünü değiştirmeden önce silme talebini sonuçlandırın.",
-  "Only member accounts can create a deletion request.":
-    "Yalnızca üye hesapları silme talebi oluşturabilir.",
+  "Account deletion applies only to members.":
+    "Hesap silme işlemi yalnızca üyeler için geçerlidir.",
   "You already have a pending deletion request.":
     "Zaten bekleyen bir silme talebiniz var.",
   "No pending deletion request was found.":

@@ -15,7 +15,12 @@ import {
   canManageMember,
   listMemberGymIds,
 } from "./memberScope.js";
-import { authed, requireRole } from "../../core/middleware.js";
+import {
+  accountMutationFor,
+  authed,
+  requireRole,
+} from "../../core/middleware.js";
+import { withAccountMutation } from "../../core/accountLifecycle.js";
 import { loadMemberPresence } from "../gyms/occupancy.js";
 import { buildProfilePhotoUrl } from "../profilePhoto/profilePhoto.js";
 import { tryNormalizePhoneToE164 } from "../../lib/phone.js";
@@ -195,6 +200,10 @@ memberControlsRouter.get(
   }),
 );
 
+const mutateMember = accountMutationFor((req) =>
+  toObjectId(String(req.params.id ?? "")),
+);
+
 const banSchema = z
   .object({
     reason: z.string().trim().min(BAN_REASON_MIN).max(BAN_REASON_MAX),
@@ -206,7 +215,7 @@ const banSchema = z
 memberControlsRouter.post(
   "/users/:id/ban",
   requireRole("owner", "admin"),
-  authed(async (req, res) => {
+  mutateMember(async (req, res) => {
     const target = await loadMember(req.params.id, res, req.user);
     if (!target) return;
     const parsed = banSchema.safeParse(req.body ?? {});
@@ -220,12 +229,18 @@ memberControlsRouter.post(
       return;
     }
     const { reason } = parsed.data;
-    await userCollection().updateOne(
+    const updated = await userCollection().updateOne(
       { _id: target.id },
       {
-        $set: { ban: { reason, bannedAt: new Date(), bannedBy: req.user.id } },
+        $set: {
+          ban: { reason, bannedAt: new Date(), bannedBy: req.user.id },
+        },
       },
     );
+    if (!updated.matchedCount) {
+      sendApiError(res, 404, "USER_NOT_FOUND", "User not found.");
+      return;
+    }
     await logMemberAudit(req.user, "member-banned", target.id, {
       reason,
       previousReason: target.doc.ban?.reason ?? null,
@@ -237,7 +252,7 @@ memberControlsRouter.post(
 memberControlsRouter.delete(
   "/users/:id/ban",
   requireRole("owner", "admin"),
-  authed(async (req, res) => {
+  mutateMember(async (req, res) => {
     const target = await loadMember(req.params.id, res, req.user);
     if (!target) return;
     const cleared = await userCollection().findOneAndUpdate(
@@ -258,7 +273,7 @@ memberControlsRouter.delete(
 memberControlsRouter.post(
   "/users/:id/freeze",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateMember(async (req, res) => {
     // Scope is checked inside the freeze lock, not here.
     const target = await loadMember(req.params.id, res, req.user, false);
     if (!target) return;
@@ -324,7 +339,7 @@ memberControlsRouter.post(
 memberControlsRouter.delete(
   "/users/:id/freeze",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateMember(async (req, res) => {
     // Scope is checked inside the freeze lock, not here.
     const target = await loadMember(req.params.id, res, req.user, false);
     if (!target) return;
@@ -369,7 +384,7 @@ const deletionOnBehalfSchema = z
 memberControlsRouter.post(
   "/users/:id/deletion-request",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateMember(async (req, res) => {
     const target = await loadMember(req.params.id, res, req.user);
     if (!target) return;
     const parsed = deletionOnBehalfSchema.safeParse(req.body ?? {});
@@ -394,29 +409,58 @@ memberControlsRouter.post(
       alreadyPending();
       return;
     }
-    try {
-      await db.collection("deletion_requests").insertOne({
-        userId: target.id,
-        email: target.doc.email,
-        name: target.doc.name,
-        requestedAt: new Date(),
-        status: "pending",
-        resolvedAt: null,
-        resolvedBy: null,
-        requestedBy: { id: req.user.id, name: req.user.name },
-        reason,
-      });
-    } catch (error) {
-      if (isDuplicateKeyError(error)) {
-        alreadyPending();
-        return;
+    const created = await withAccountMutation(req.user.id, async (actor) => {
+      const currentRole = actor.role ?? "member";
+      if (currentRole === "member") {
+        sendApiError(
+          res,
+          403,
+          "FORBIDDEN",
+          "You are not authorized to perform this action.",
+        );
+        return false;
       }
-      throw error;
-    }
-    await logMemberAudit(req.user, "account-deletion-requested", target.id, {
-      onBehalf: true,
-      reason,
+      const currentActor = {
+        ...req.user,
+        role: currentRole,
+        gymIds: actor.gymIds ?? [],
+        email: actor.email,
+      };
+      if (!canManageMember(currentActor, await listMemberGymIds(target.id))) {
+        sendOutOfScope(res);
+        return false;
+      }
+      try {
+        await db.collection("deletion_requests").insertOne({
+          userId: target.id,
+          email: target.doc.email,
+          name: target.doc.name,
+          requestedAt: new Date(),
+          status: "pending",
+          resolvedAt: null,
+          resolvedBy: null,
+          requestedBy: { id: req.user.id, name: actor.name },
+          reason,
+        });
+      } catch (error) {
+        if (isDuplicateKeyError(error)) {
+          alreadyPending();
+          return false;
+        }
+        throw error;
+      }
+      await logMemberAudit(
+        currentActor,
+        "account-deletion-requested",
+        target.id,
+        {
+          onBehalf: true,
+          reason,
+        },
+      );
+      return true;
     });
+    if (!created) return;
     res.json({ ok: true });
   }),
 );

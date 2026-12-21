@@ -7,7 +7,7 @@ import type { SessionUser } from "./middleware.js";
  * (null) for chain-level actions such as gym CRUD or chain settings.
  */
 export async function logAudit(
-  actor: Pick<SessionUser, "id" | "email">,
+  actor: { id: string; email: string | null },
   action: string,
   targetId?: string,
   details?: Record<string, unknown>,

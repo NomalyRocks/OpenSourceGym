@@ -6,6 +6,11 @@ import { expo } from "@better-auth/expo";
 import { createHash, randomUUID } from "node:crypto";
 import { getLegalConfig } from "../features/settings/legal.js";
 import { MongoServerError } from "mongodb";
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../core/accountLifecycle.js";
+import { SubscriptionLockTimeoutError } from "../core/redisLock.js";
 import { db, userCollection } from "../core/db.js";
 import { acquireLock, redis } from "../core/redis.js";
 import { createAuthSecondaryStorage } from "./authStorage.js";
@@ -177,6 +182,27 @@ async function reservePhoneForSignup(phoneE164: string): Promise<void> {
   if (!reserved) throw duplicatePhoneError();
 }
 
+async function withAuthAccount<T>(
+  id: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await withAccountMutation(id, work);
+  } catch (error) {
+    if (error instanceof AccountUnavailableError) {
+      throw new APIError("UNAUTHORIZED", {
+        message: "Account is no longer active.",
+      });
+    }
+    if (error instanceof SubscriptionLockTimeoutError) {
+      throw new APIError("SERVICE_UNAVAILABLE", {
+        message: "Account is busy. Please retry.",
+      });
+    }
+    throw error;
+  }
+}
+
 export const auth = betterAuth({
   baseURL: env.betterAuthUrl,
   secret: env.betterAuthSecret,
@@ -317,6 +343,37 @@ export const auth = betterAuth({
           }
         }
       }
+
+      // Keep session creation and user updates registered through the adapter's
+      // cache publication. Refreshes on the read path are fenced by Redis.
+      const adapter = ctx.context.internalAdapter;
+      return {
+        context: {
+          context: {
+            internalAdapter: {
+              ...adapter,
+              createSession: (
+                ...args: Parameters<typeof adapter.createSession>
+              ) =>
+                withAuthAccount(args[0], () => adapter.createSession(...args)),
+              updateUser: (...args: Parameters<typeof adapter.updateUser>) =>
+                withAuthAccount(args[0], () => adapter.updateUser(...args)),
+              updateUserByEmail: async (
+                ...args: Parameters<typeof adapter.updateUserByEmail>
+              ) => {
+                const account = await adapter.findUserByEmail(args[0]);
+                if (!account)
+                  throw new APIError("UNAUTHORIZED", {
+                    message: "Account is no longer active.",
+                  });
+                return withAuthAccount(account.user.id, () =>
+                  adapter.updateUser(account.user.id, args[1]),
+                );
+              },
+            },
+          },
+        },
+      };
     }),
     // A correct code proves possession of the mailbox, so a real user's
     // check + reset flow is not charged twice against the cap.
@@ -436,11 +493,14 @@ export const auth = betterAuth({
         },
         after: async (session) => {
           try {
-            await enforceSessionPolicy(
-              session as unknown as { userId: string },
+            const subject = session as unknown as { userId: string };
+            await withAccountMutation(subject.userId, () =>
+              enforceSessionPolicy(subject),
             );
           } catch (err) {
-            console.error("session policy enforcement failed:", err);
+            if (!(err instanceof AccountUnavailableError)) {
+              console.error("session policy enforcement failed:", err);
+            }
           }
         },
       },

@@ -1,3 +1,7 @@
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
 import { Router } from "express";
 import { ObjectId } from "mongodb";
 import type {
@@ -180,12 +184,25 @@ receptionRouter.post(
       return;
     }
     try {
-      await withGateUserLifecycleLock(fields.userId, async (assertOwned) => {
+      const run = async (assertOwned: () => Promise<void>) => {
         assertLifecycleOwned = assertOwned;
         await assertOwned();
         await attempt();
-      });
+      };
+      if (fields.direction === "in") {
+        await withAccountMutation(fields.userId, (_user, assertOwned) =>
+          run(assertOwned),
+        );
+      } else {
+        await withGateUserLifecycleLock(fields.userId, run);
+      }
     } catch (error) {
+      if (error instanceof AccountUnavailableError) {
+        assertLifecycleOwned = null;
+        targetExists = false;
+        await refuse(404, "USER_NOT_FOUND", "The user was not found.");
+        return;
+      }
       if (!(error instanceof SubscriptionLockTimeoutError)) throw error;
       assertLifecycleOwned = null;
       targetExists = false;

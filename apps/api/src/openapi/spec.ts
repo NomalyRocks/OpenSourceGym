@@ -592,7 +592,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Open a deletion request on a member's behalf",
         ...requiredRole(
           "owner | admin | staff",
-          "Creates a pending request recording who asked and why; only an owner can approve it",
+          "Creates a pending request under the member lifecycle guard. Only an owner can approve it.",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(createMemberDeletionRequestSchema),
@@ -601,6 +601,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
           "400": apiErrorResponse,
           "404": apiErrorResponse,
           "409": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },
@@ -1096,7 +1097,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Approve account deletion request",
         ...requiredRole(
           "owner",
-          "Starts or retries permanent member data erasure. Approval is recorded after all cleanup completes.",
+          "Claims the member account and starts or retries erasure. Approval is recorded after session, photo, and related data cleanup completes.",
         ),
         requestParams: { path: idPathParams },
         responses: protectedResponses({
@@ -1114,13 +1115,14 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Reject account deletion request",
         ...requiredRole(
           "owner",
-          "Rejects a pending request if erasure has not started (409 DELETION_IN_PROGRESS otherwise)",
+          "Rejects a pending request before erasure starts, or resumes an interrupted rejection audit.",
         ),
         requestParams: { path: idPathParams },
         responses: protectedResponses({
           "200": jsonResponse("Request rejected", okSchema),
           "404": apiErrorResponse,
           "409": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },
@@ -1426,7 +1428,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Get my account deletion request",
         ...requiredRole(
           "admin | staff | member",
-          "Returns the latest deletion request status for the signed-in user",
+          "Returns the pending deletion request status if present, or the latest request status.",
         ),
         responses: protectedResponses({
           "200": jsonResponse(
@@ -1446,6 +1448,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         responses: protectedResponses({
           "200": jsonResponse("Request created", okSchema),
           "409": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
       delete: {
@@ -1459,6 +1462,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         responses: protectedResponses({
           "200": jsonResponse("Request withdrawn", okSchema),
           "404": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },

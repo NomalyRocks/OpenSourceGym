@@ -8,7 +8,11 @@ import type {
 import { sendApiError } from "../../core/apiError.js";
 import { toObjectId, userCollection } from "../../core/db.js";
 import { logAuditPerGym } from "../../core/audit.js";
-import { authed, requireRole } from "../../core/middleware.js";
+import {
+  accountMutationFor,
+  authed,
+  requireRole,
+} from "../../core/middleware.js";
 import { canAccessGym, validateSubscriptionGymIds } from "../gyms/gyms.js";
 import { findPackage } from "../packages/packages.js";
 import { getChainCurrency } from "../payments/money.js";
@@ -29,6 +33,10 @@ import { canSeeSale, toSubscriptionDtos } from "./subscriptionDto.js";
 import { listSubscriptionsWithDebt } from "./subscriptionsWithDebt.js";
 
 export const subscriptionsRouter: Router = Router();
+const mutateSubscription = accountMutationFor(async (req) => {
+  const id = toObjectId(String(req.params.id ?? ""));
+  return id ? ((await findSubscription(id))?.userId ?? null) : null;
+});
 
 type GymCheckFailure = Extract<
   Awaited<ReturnType<typeof validateSubscriptionGymIds>>,
@@ -56,13 +64,17 @@ function sendGymCheckError(res: Response, reason: GymCheckFailure): void {
   }
 }
 
+const sellSubscription = accountMutationFor((req) =>
+  toObjectId(String(req.body?.userId ?? "")),
+);
+
 // US-6: sell a period (catalog package or custom grant). Members are chain-wide,
 // so the route is not gym-scoped; instead the caller must have access to EVERY
 // gym listed.
 subscriptionsRouter.post(
   "/subscriptions",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  sellSubscription(async (req, res) => {
     const parsed = confirmedSaleSchema.safeParse(req.body ?? {});
     const targetId = parsed.success ? toObjectId(parsed.data.userId) : null;
     if (!parsed.success || !targetId) {
@@ -271,7 +283,7 @@ const setSubscriptionGymsSchema = z
 subscriptionsRouter.put(
   "/subscriptions/:id/gyms",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateSubscription(async (req, res) => {
     const subscriptionId = toObjectId(String(req.params.id ?? ""));
     const parsed = setSubscriptionGymsSchema.safeParse(req.body ?? {});
     if (!subscriptionId || !parsed.success) {
@@ -358,7 +370,7 @@ subscriptionsRouter.put(
 subscriptionsRouter.delete(
   "/subscriptions/:id",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateSubscription(async (req, res) => {
     const subscriptionId = toObjectId(String(req.params.id ?? ""));
     if (!subscriptionId) {
       sendApiError(

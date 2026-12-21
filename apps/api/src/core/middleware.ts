@@ -4,7 +4,12 @@ import { fromNodeHeaders } from "better-auth/node";
 import type { MyProfile, Role } from "@opengym/shared";
 import { auth } from "../auth/auth.js";
 import { sendApiError } from "./apiError.js";
-import { userCollection } from "./db.js";
+import { toObjectId, userCollection } from "./db.js";
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "./accountLifecycle.js";
+import { SubscriptionLockTimeoutError } from "./redisLock.js";
 import { buildProfilePhotoUrl } from "../features/profilePhoto/profilePhoto.js";
 import { findGym, type GymDoc } from "../features/gyms/gyms.js";
 
@@ -49,6 +54,51 @@ export type AuthedHandler = (
 export function authed(handler: AuthedHandler): RequestHandler {
   return (req, res, next) => handler(req as AuthedRequest, res, next);
 }
+
+/** Keeps an authenticated mutation and its audit within the account guard. */
+export function accountMutationFor(
+  target?: (
+    req: AuthedRequest,
+  ) => string | ObjectId | null | Promise<string | ObjectId | null>,
+) {
+  return (handler: AuthedHandler): RequestHandler =>
+    authed(async (req, res, next) => {
+      const id = target ? await target(req) : req.user.id;
+      if (!id || !toObjectId(id.toString())) {
+        await handler(req, res, next);
+        return;
+      }
+      try {
+        await withAccountMutation(id, async () => handler(req, res, next));
+      } catch (error) {
+        if (res.headersSent) throw error;
+        if (error instanceof AccountUnavailableError) {
+          if (target)
+            sendApiError(res, 404, "USER_NOT_FOUND", "User not found.");
+          else
+            sendApiError(
+              res,
+              401,
+              "AUTH_REQUIRED",
+              "Account is no longer active.",
+            );
+          return;
+        }
+        if (error instanceof SubscriptionLockTimeoutError) {
+          sendApiError(
+            res,
+            503,
+            "SUBSCRIPTION_BUSY",
+            "A member operation is in progress. Please try again.",
+          );
+          return;
+        }
+        throw error;
+      }
+    });
+}
+
+export const accountMutation = accountMutationFor();
 
 export type GymHandler = (
   req: GymRequest,

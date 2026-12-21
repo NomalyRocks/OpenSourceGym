@@ -650,11 +650,12 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/deletionRequests/router.ts`
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId for deletion request.
-- Behavior: approval can start or resume erasure. The request stays pending until cleanup completes. Besides the erasure listed in `docs/member-controls.md`, the member's payments are anonymised (`userId`, `note` and `void.reason` become null; amounts, method, gym, date, recorder and package snapshot stay) and the free-text void reason is removed from `payment-voided` audit rows.
+- Approval starts or resumes erasure. A durable account claim closes writes and role changes. The request stays pending with `erasureStartedAt` set until cleanup completes, including reconciliation of outstanding photo uploads. A write with an unknown outcome keeps its registration until the outcome can be established.
+- Cleanup removes session and OTP records, requester names, and private gate data. Payments retain financial totals and catalog labels. Member links and free text are cleared, and retained custom labels become “Custom subscription.”
 - Success: `200` JSON `{ ok: true }`.
 - Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `409 DELETION_MEMBER_ONLY "Only member accounts can be deleted."`; `503 SUBSCRIPTION_BUSY`; `503 DELETION_CLEANUP_FAILED "Profile photo could not be deleted from storage. Please try again."`; terminal errors.
 - Rate limit: none.
-- Audit-logged: yes, `account-deletion-approved` once per request, with `details.deletionRequestId`.
+- Audit-logged: yes, `account-deletion-approved` once per request, with the request ID as the audit ID. Retries preserve the committed audit actor.
 
 ### `POST /api/admin/deletion-requests/:id/reject`
 
@@ -662,9 +663,9 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId for deletion request.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `409 DELETION_IN_PROGRESS "Account deletion is already in progress."`; terminal errors.
+- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `409 DELETION_IN_PROGRESS "Account deletion is already in progress."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: none.
-- Audit-logged: yes, `account-deletion-rejected`.
+- Audit-logged: yes, `account-deletion-rejected`. Retry the same endpoint to finish an interrupted audit write.
 
 ## Member Controls Router (`/api/admin/users/:id`)
 
@@ -730,7 +731,7 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 - Path params: `id: string` Mongo ObjectId of a member.
 - Body: strict object `{ reason?: string trim max 500 }` (`CreateMemberDeletionRequest`). Opens a deletion request on the member's behalf; approval stays owner-only (`POST /api/admin/deletion-requests/:id/approve`).
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; target errors above (`INVALID_USER`, `USER_NOT_FOUND`, `MEMBER_ONLY`, `GYM_OUT_OF_SCOPE`); `400 INVALID_REQUEST "Invalid request."`; `409 DELETION_ALREADY_PENDING "This member already has a pending deletion request."`; terminal errors.
+- Errors: common `requireRole`; target errors above (`INVALID_USER`, `USER_NOT_FOUND`, `MEMBER_ONLY`, `GYM_OUT_OF_SCOPE`); `400 INVALID_REQUEST "Invalid request."`; `409 DELETION_ALREADY_PENDING "This member already has a pending deletion request."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: none.
 - Audit-logged: yes, `account-deletion-requested` (details `{ onBehalf: true, reason }`, per gym).
 
@@ -874,6 +875,7 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 - Source: `apps/api/src/features/me/deletionRequestRouter.ts`
 - Auth: `requireRole("owner", "admin", "staff", "member")`; `mustChangePassword` gate applies.
 - Params/body: none.
+- The pending request takes precedence over newer resolved requests.
 - Success: `200` JSON, `MyDeletionRequest` (`packages/shared/src/index.ts`): `{ status: "none" | "pending" | "rejected"; requestedAt: string | null }`.
 - Errors: common `requireRole`; terminal errors.
 - Rate limit: none.
@@ -885,7 +887,7 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 - Auth: `requireRole("owner", "admin", "staff", "member")`; handler additionally requires `req.user.role === "member"`; `mustChangePassword` gate applies.
 - Params/body: none.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `403 DELETION_MEMBER_ONLY "Only member accounts can create a deletion request."`; `409 DELETION_ALREADY_PENDING "You already have a pending deletion request."`; terminal errors.
+- Errors: common `requireRole`; `403 DELETION_MEMBER_ONLY "Only member accounts can create a deletion request."`; `409 DELETION_ALREADY_PENDING "You already have a pending deletion request."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: none.
 - Audit-logged: yes, `account-deletion-requested`.
 
@@ -895,7 +897,7 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 - Auth: `requireRole("owner", "admin", "staff", "member")`; `mustChangePassword` gate applies.
 - Params/body: none. Withdrawal is available until erasure starts.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `404 DELETION_NOT_PENDING "No pending deletion request was found."`; terminal errors.
+- Errors: common `requireRole`; `404 DELETION_NOT_PENDING "No pending deletion request was found."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: none.
 - Audit-logged: yes, `account-deletion-cancelled`.
 

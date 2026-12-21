@@ -3,7 +3,12 @@ import type { ObjectId } from "mongodb";
 import { z } from "zod";
 import type { ApiErrorCode, DeletionRequest, Page } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
-import { db, toObjectId } from "../../core/db.js";
+import { db, toObjectId, userCollection } from "../../core/db.js";
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
+import { SubscriptionLockTimeoutError } from "../../core/redisLock.js";
 import { logAudit } from "../../core/audit.js";
 import { authed, requireRole } from "../../core/middleware.js";
 import {
@@ -115,6 +120,26 @@ deletionRequestsRouter.post(
   }),
 );
 
+async function commitRejectionAudit(
+  requestId: ObjectId,
+  targetId: ObjectId,
+  actorId: string,
+): Promise<void> {
+  const actor = toObjectId(actorId);
+  const user = actor ? await userCollection().findOne({ _id: actor }) : null;
+  await logAudit(
+    { id: actorId, email: user?.email ?? null },
+    "account-deletion-rejected",
+    targetId.toHexString(),
+    { deletionRequestId: requestId.toHexString() },
+    null,
+    requestId,
+  );
+  await db
+    .collection("deletion_requests")
+    .updateOne({ _id: requestId }, { $unset: { rejectionAuditPending: "" } });
+}
+
 deletionRequestsRouter.post(
   "/deletion-requests/:id/reject",
   requireRole("owner"),
@@ -125,31 +150,83 @@ deletionRequestsRouter.post(
       return;
     }
     const requests = db.collection("deletion_requests");
-    const rejected = await requests.findOneAndUpdate(
-      { _id: requestId, status: "pending", erasureStartedAt: null },
-      {
-        $set: {
-          status: "rejected",
-          resolvedAt: new Date(),
-          resolvedBy: req.user.id,
-        },
-      },
-    );
-    if (!rejected) {
-      const existing = await requests.findOne({ _id: requestId });
-      const conflict: ErasureConflict | "in-progress" = !existing
-        ? "missing"
-        : existing.status === "pending" && existing.erasureStartedAt
-          ? "in-progress"
-          : "resolved";
-      sendApiError(res, ...conflicts[conflict]);
+    const request = await requests.findOne({ _id: requestId });
+    if (!request) {
+      sendApiError(res, ...conflicts.missing);
       return;
     }
-    await logAudit(
-      req.user,
-      "account-deletion-rejected",
-      (rejected.userId as ObjectId).toHexString(),
-    );
-    res.json({ ok: true });
+    const targetId = request.userId as ObjectId;
+    if (request.status === "rejected" && request.rejectionAuditPending) {
+      await commitRejectionAudit(
+        requestId,
+        targetId,
+        String(request.resolvedBy),
+      );
+      res.json({ ok: true });
+      return;
+    }
+    if (request.status === "pending" && request.erasureStartedAt) {
+      sendApiError(res, ...conflicts["in-progress"]);
+      return;
+    }
+    if (request.status !== "pending") {
+      sendApiError(res, ...conflicts.resolved);
+      return;
+    }
+    try {
+      await withAccountMutation(targetId, async () => {
+        const rejected = await requests.findOneAndUpdate(
+          { _id: requestId, status: "pending", erasureStartedAt: null },
+          {
+            $set: {
+              status: "rejected",
+              resolvedAt: new Date(),
+              resolvedBy: req.user.id,
+              rejectionAuditPending: true,
+            },
+          },
+          { returnDocument: "after" },
+        );
+        const intent =
+          rejected ??
+          (await requests.findOne({
+            _id: requestId,
+            status: "rejected",
+            rejectionAuditPending: true,
+          }));
+        if (!intent) {
+          const existing = await requests.findOne({ _id: requestId });
+          sendApiError(
+            res,
+            ...conflicts[
+              existing?.erasureStartedAt ? "in-progress" : "resolved"
+            ],
+          );
+          return;
+        }
+        await commitRejectionAudit(
+          requestId,
+          targetId,
+          String(intent.resolvedBy),
+        );
+        res.json({ ok: true });
+      });
+    } catch (error) {
+      if (error instanceof AccountUnavailableError) {
+        const latest = await requests.findOne({ _id: requestId });
+        sendApiError(
+          res,
+          ...conflicts[
+            latest?.status === "pending" ? "in-progress" : "resolved"
+          ],
+        );
+        return;
+      }
+      if (error instanceof SubscriptionLockTimeoutError) {
+        sendApiError(res, ...conflicts.busy);
+        return;
+      }
+      throw error;
+    }
   }),
 );

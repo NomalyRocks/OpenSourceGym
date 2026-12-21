@@ -15,7 +15,10 @@ import {
 } from "./weightHistory.js";
 import { sendApiError } from "../../core/apiError.js";
 import { redis } from "../../core/redis.js";
-import { withGateUserLifecycleLock } from "../gate/locks.js";
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
 import { SubscriptionLockTimeoutError } from "../subscriptions/subscriptions.js";
 import { authed, requireRole } from "../../core/middleware.js";
 import { logAudit } from "../../core/audit.js";
@@ -109,9 +112,9 @@ bodyRouter.patch(
     }
 
     try {
-      const body = await withGateUserLifecycleLock(
+      const body = await withAccountMutation(
         req.user.id,
-        async (assertOwned) => {
+        async (_user, assertOwned) => {
           await assertOwned();
           const result = await userCollection().updateOne(
             { _id: new ObjectId(req.user.id) },
@@ -163,6 +166,10 @@ bodyRouter.patch(
       }
       res.json(body);
     } catch (error) {
+      if (error instanceof AccountUnavailableError) {
+        sendApiError(res, 401, "AUTH_REQUIRED", "Account is no longer active.");
+        return;
+      }
       if (!(error instanceof SubscriptionLockTimeoutError)) throw error;
       sendApiError(
         res,

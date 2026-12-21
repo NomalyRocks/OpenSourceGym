@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { PageHeader } from "../components/PageHeader";
 import type { DeletionRequest, Page } from "@opengym/shared";
 import { api, isAbortError } from "../lib/api";
+import { createRequestVersion } from "../lib/requestVersion";
 import { errorMessage } from "../i18n/errors";
 import { dateLocale } from "../i18n/format";
 import type { WebTranslationKey } from "../i18n/resources";
@@ -21,6 +22,9 @@ export function DataRequests() {
   const [requests, setRequests] = useState<DeletionRequest[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [status, setStatus] = useState("");
+  const selectedStatus = useRef("");
+  const [filterVersion] = useState(createRequestVersion);
+  const [loadVersion] = useState(createRequestVersion);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -28,33 +32,37 @@ export function DataRequests() {
   /** Without `cursor`, load the first page (resetting the list); otherwise append the next page. */
   const load = useCallback(
     async (cursor: string | null, signal?: AbortSignal) => {
+      loadVersion.advance();
+      const isLatest = loadVersion.check();
+      const isCurrent = () => isLatest() && !signal?.aborted;
       setLoading(true);
       const params = new URLSearchParams();
       if (cursor) params.set("cursor", cursor);
-      if (status) params.set("status", status);
+      if (selectedStatus.current) params.set("status", selectedStatus.current);
       try {
         const page = await api<Page<DeletionRequest>>(
           `/api/admin/deletion-requests?${params.toString()}`,
           { signal },
         );
+        if (!isCurrent()) return;
         setRequests((prev) => (cursor ? [...prev, ...page.items] : page.items));
         setNextCursor(page.nextCursor);
         setError(null);
       } catch (err) {
-        if (isAbortError(err)) return;
+        if (!isCurrent() || isAbortError(err)) return;
         setError(errorMessage(err, t, "Could not load data."));
       } finally {
-        setLoading(false);
+        if (isCurrent()) setLoading(false);
       }
     },
-    [status, t],
+    [loadVersion, t],
   );
 
   useEffect(() => {
     const controller = new AbortController();
     void load(null, controller.signal);
     return () => controller.abort();
-  }, [load]);
+  }, [load, status]);
 
   async function approve(r: DeletionRequest) {
     const who = r.name || r.email || t("This member's account");
@@ -68,6 +76,7 @@ export function DataRequests() {
     ) {
       return;
     }
+    const sameFilter = filterVersion.check();
     setBusyId(r.id);
     setError(null);
     try {
@@ -77,13 +86,14 @@ export function DataRequests() {
       await load(null);
     } catch (err) {
       await load(null);
-      setError(errorMessage(err, t, "The operation failed."));
+      if (sameFilter()) setError(errorMessage(err, t, "The operation failed."));
     } finally {
       setBusyId(null);
     }
   }
 
   async function reject(r: DeletionRequest) {
+    const sameFilter = filterVersion.check();
     setBusyId(r.id);
     setError(null);
     try {
@@ -93,7 +103,7 @@ export function DataRequests() {
       await load(null);
     } catch (err) {
       await load(null);
-      setError(errorMessage(err, t, "The operation failed."));
+      if (sameFilter()) setError(errorMessage(err, t, "The operation failed."));
     } finally {
       setBusyId(null);
     }
@@ -111,7 +121,12 @@ export function DataRequests() {
           <select
             id="deletion-status"
             value={status}
-            onChange={(e) => setStatus(e.target.value)}
+            onChange={(e) => {
+              selectedStatus.current = e.target.value;
+              filterVersion.advance();
+              loadVersion.advance();
+              setStatus(e.target.value);
+            }}
           >
             <option value="">{t("All")}</option>
             {Object.entries(statusMeta).map(([value, meta]) => (
@@ -141,7 +156,11 @@ export function DataRequests() {
                   {r.name || "—"}
                   <span className="hint">
                     {r.requestedBy
-                      ? t("Requested by {{name}}", { name: r.requestedBy.name })
+                      ? r.requestedBy.name
+                        ? t("Requested by {{name}}", {
+                            name: r.requestedBy.name,
+                          })
+                        : t("Requested by staff")
                       : t("Requested by the member")}
                   </span>
                   {r.reason && (

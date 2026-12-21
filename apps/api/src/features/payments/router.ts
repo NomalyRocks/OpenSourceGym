@@ -1,10 +1,18 @@
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
 import { Router, type Response } from "express";
 import { z } from "zod";
 import type { Payment, PaymentResult, Subscription } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
 import { logAudit, logAuditPerGym } from "../../core/audit.js";
 import { db, toObjectId } from "../../core/db.js";
-import { authed, requireRole } from "../../core/middleware.js";
+import {
+  accountMutationFor,
+  authed,
+  requireRole,
+} from "../../core/middleware.js";
 import { canAccessGym } from "../gyms/gyms.js";
 import {
   findSubscription,
@@ -27,6 +35,10 @@ import {
 import { paymentCollection } from "./paymentStore.js";
 
 export const paymentsRouter: Router = Router();
+const mutateSubscription = accountMutationFor(async (req) => {
+  const id = toObjectId(String(req.params.id ?? ""));
+  return id ? ((await findSubscription(id))?.userId ?? null) : null;
+});
 
 const MAX_PAYMENTS_PER_PERIOD = 200;
 
@@ -101,7 +113,7 @@ paymentsRouter.get(
 paymentsRouter.post(
   "/subscriptions/:id/payments",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateSubscription(async (req, res) => {
     const id = toObjectId(String(req.params.id ?? ""));
     const parsed = recordPaymentSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -181,6 +193,7 @@ paymentsRouter.post(
             currency: result.payment.currency,
             method: result.payment.method,
             packageName: result.payment.packageName,
+            custom: result.payment.packageId === null,
             balanceMinor: result.standing.balanceMinor,
           },
           result.payment.gymId,
@@ -232,14 +245,15 @@ paymentsRouter.post(
       );
       return;
     }
+    if (!payment.userId) {
+      sendApiError(res, 404, "PAYMENT_NOT_FOUND", "Payment not found.");
+      return;
+    }
+    const targetId = payment.userId;
     let result: Awaited<ReturnType<typeof voidPayment>>;
     try {
-      result = await voidPayment(
-        id,
-        req.user.id,
-        parsed.data.reason,
-        db,
-        async (voided) => {
+      result = await withAccountMutation(targetId, () =>
+        voidPayment(id, req.user.id, parsed.data.reason, db, async (voided) => {
           await logAudit(
             req.user,
             "payment-voided",
@@ -253,9 +267,13 @@ paymentsRouter.post(
             },
             voided.gymId,
           );
-        },
+        }),
       );
     } catch (error) {
+      if (error instanceof AccountUnavailableError) {
+        sendApiError(res, 404, "PAYMENT_NOT_FOUND", "Payment not found.");
+        return;
+      }
       if (error instanceof SubscriptionLockTimeoutError) {
         sendBusy(res);
         return;
@@ -293,7 +311,7 @@ paymentsRouter.post(
 paymentsRouter.patch(
   "/subscriptions/:id/sale",
   requireRole("owner", "admin"),
-  authed(async (req, res) => {
+  mutateSubscription(async (req, res) => {
     const id = toObjectId(String(req.params.id ?? ""));
     const parsed = updateSaleSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
