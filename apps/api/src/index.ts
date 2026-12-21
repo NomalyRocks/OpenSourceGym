@@ -40,6 +40,7 @@ import { backfillLegacyUserPhones } from "./repairs/phoneBackfill.js";
 import { repairLegacySubscriptionOverlaps } from "./features/subscriptions/subscriptions.js";
 import { assertProductionProfilePhotoConfig } from "./features/profilePhoto/profilePhoto.js";
 import { sendApiError } from "./core/apiError.js";
+import { resumeLegacyAccountDeletions } from "./repairs/resumeLegacyAccountDeletions.js";
 import { seedLegacyMonthPackages } from "./repairs/seedLegacyPackages.js";
 import { openApiRouter } from "./openapi/router.js";
 
@@ -195,6 +196,7 @@ async function main() {
   await backfillLegacyUserPhones();
   await renameLegacyConsentFields();
   await ensureIndexes();
+  await resumeLegacyAccountDeletions();
   await seedLegacyMonthPackages();
   await connectRedis();
   await repairLegacySubscriptionOverlaps();

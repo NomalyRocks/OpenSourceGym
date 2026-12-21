@@ -56,6 +56,9 @@ const codeMessages = {
   MEMBER_BANNED: "Unban the member before changing their role.",
   MEMBER_FROZEN: "End the member's freeze before changing their role.",
   LOCAL_FILE_READ_FAILED: "The selected photo could not be read.",
+  DELETION_IN_PROGRESS: "Account deletion is already in progress.",
+  DELETION_PENDING:
+    "Resolve the member's deletion request before changing their role.",
   DELETION_MEMBER_ONLY: "Only member accounts can create a deletion request.",
   DELETION_ALREADY_PENDING: "You already have a pending deletion request.",
   DELETION_NOT_PENDING: "No pending deletion request was found.",

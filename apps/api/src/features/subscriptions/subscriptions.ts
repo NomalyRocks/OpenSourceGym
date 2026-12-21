@@ -9,7 +9,12 @@ import type {
 } from "@opengym/shared";
 import { ObjectId } from "mongodb";
 import type { Db, WithId } from "mongodb";
-import { db, gymCollection, isDuplicateKeyError } from "../../core/db.js";
+import {
+  db,
+  gymCollection,
+  isDuplicateKeyError,
+  userCollection,
+} from "../../core/db.js";
 import {
   hasLivePayments,
   sumPaidBySubscription,
@@ -124,6 +129,8 @@ export class RequestIdConflictError extends Error {
   }
 }
 
+export class SubscriptionUserNotFoundError extends Error {}
+
 export class SubscriptionLockTimeoutError extends Error {
   constructor() {
     super("A subscription operation is being processed by another request.");
@@ -229,6 +236,14 @@ export async function createSequentialSubscription(
     USER_LOCK_LEASE_MS,
     USER_LOCK_WAIT_MS,
     async (assertOwned) => {
+      if (
+        !(await userCollection(database).findOne(
+          { _id: input.userId },
+          { projection: { _id: 1 } },
+        ))
+      ) {
+        throw new SubscriptionUserNotFoundError("User not found.");
+      }
       // A freeze credit interrupted half-way must land before the new period
       // is planned from the latest end, or it would overlap the late shift.
       await finishPendingCredit(input.userId, assertOwned, database);

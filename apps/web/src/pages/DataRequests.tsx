@@ -76,6 +76,7 @@ export function DataRequests() {
       });
       await load(null);
     } catch (err) {
+      await load(null);
       setError(errorMessage(err, t, "The operation failed."));
     } finally {
       setBusyId(null);
@@ -91,6 +92,7 @@ export function DataRequests() {
       });
       await load(null);
     } catch (err) {
+      await load(null);
       setError(errorMessage(err, t, "The operation failed."));
     } finally {
       setBusyId(null);
@@ -158,6 +160,9 @@ export function DataRequests() {
                   <span className={`badge ${statusMeta[r.status].cls}`}>
                     {t(statusMeta[r.status].label)}
                   </span>
+                  {r.status === "pending" && r.erasureStartedAt && (
+                    <span className="hint">{t("Deletion incomplete")}</span>
+                  )}
                 </td>
                 <td>
                   {r.status === "pending" && (
@@ -167,16 +172,18 @@ export function DataRequests() {
                         disabled={busyId === r.id}
                         onClick={() => void approve(r)}
                       >
-                        {t("Approve")}
+                        {t(r.erasureStartedAt ? "Retry deletion" : "Approve")}
                       </button>
-                      <button
-                        type="button"
-                        className="ghost"
-                        disabled={busyId === r.id}
-                        onClick={() => void reject(r)}
-                      >
-                        {t("Reject")}
-                      </button>
+                      {!r.erasureStartedAt && (
+                        <button
+                          type="button"
+                          className="ghost"
+                          disabled={busyId === r.id}
+                          onClick={() => void reject(r)}
+                        >
+                          {t("Reject")}
+                        </button>
+                      )}
                     </div>
                   )}
                 </td>

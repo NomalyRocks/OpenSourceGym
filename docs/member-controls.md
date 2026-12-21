@@ -125,3 +125,15 @@ creates a `deletion_requests` row with `requestedBy: { id, name }` and
 `DELETION_ALREADY_PENDING` rule as the member route. Approval stays
 owner-only on the existing Data Requests page, which now shows who asked and
 why. Audit: `account-deletion-requested`.
+
+Approval checks that the account is still a member. Pending requests block
+promotion (`DELETION_PENDING`). Once erasure starts, the request stays pending
+with `erasureStartedAt` set until cleanup completes. Owners can retry from Data
+Requests. Rejection returns `DELETION_IN_PROGRESS` and member withdrawal returns
+`DELETION_NOT_PENDING` during cleanup.
+
+Erasure revokes sessions, sweeps the member's photo prefix, deletes the account
+and its membership and health records, and clears its personal data from
+retained financial, entry and audit records. The API writes one approval audit
+row per request and clears the request's email, name and reason when it marks
+the request approved.

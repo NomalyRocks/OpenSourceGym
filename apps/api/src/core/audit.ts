@@ -1,3 +1,4 @@
+import type { ObjectId } from "mongodb";
 import { db } from "./db.js";
 import type { SessionUser } from "./middleware.js";
 
@@ -11,8 +12,10 @@ export async function logAudit(
   targetId?: string,
   details?: Record<string, unknown>,
   gymId?: string | null,
+  recordId?: ObjectId,
 ): Promise<void> {
-  await db.collection("audit_logs").insertOne({
+  const audit = db.collection("audit_logs");
+  const record = {
     actorId: actor.id,
     actorEmail: actor.email,
     action,
@@ -20,7 +23,16 @@ export async function logAudit(
     details: details ?? null,
     gymId: gymId ?? null,
     at: new Date(),
-  });
+  };
+  if (recordId) {
+    await audit.updateOne(
+      { _id: recordId },
+      { $setOnInsert: record },
+      { upsert: true },
+    );
+  } else {
+    await audit.insertOne(record);
+  }
 }
 
 /**

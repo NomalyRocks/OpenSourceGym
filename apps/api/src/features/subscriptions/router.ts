@@ -20,6 +20,7 @@ import {
   setSubscriptionGymIds,
   subscriptionCollection,
   SubscriptionLockTimeoutError,
+  SubscriptionUserNotFoundError,
   type SaleSnapshot,
 } from "./subscriptions.js";
 import { mayChoosePrice } from "./sale.js";
@@ -233,6 +234,10 @@ subscriptionsRouter.post(
         endsAt: created.endsAt.toISOString(),
       });
     } catch (error) {
+      if (error instanceof SubscriptionUserNotFoundError) {
+        sendApiError(res, 404, "USER_NOT_FOUND", "User not found.");
+        return;
+      }
       if (error instanceof SubscriptionLockTimeoutError) {
         sendApiError(
           res,

@@ -90,6 +90,12 @@ test(
 
       // create: the new period must start behind the CREDITED end, not the stale one
       const createUser = new ObjectId();
+      await db.collection("user").insertOne({
+        _id: createUser,
+        email: `${createUser.toHexString()}@example.com`,
+        name: "Freeze credit member",
+        role: "member",
+      });
       const running = periodOf(createUser, -28, 2);
       await subscriptions.insertOne(running);
       await interruptedFreeze(createUser, running._id, 12, -28);

@@ -63,6 +63,9 @@ const codeMessages: Record<ApiErrorCode, WebTranslationKey> = {
     "This subscription period has already started and cannot be cancelled.",
   GYM_LOCATION_UNSET:
     "Entry is unavailable because the gym location is not configured. Please contact reception.",
+  DELETION_IN_PROGRESS: "Account deletion is already in progress.",
+  DELETION_PENDING:
+    "Resolve the member's deletion request before changing their role.",
   DELETION_MEMBER_ONLY: "Only member accounts can create a deletion request.",
   DELETION_ALREADY_PENDING: "You already have a pending deletion request.",
   DELETION_NOT_PENDING: "No pending deletion request was found.",

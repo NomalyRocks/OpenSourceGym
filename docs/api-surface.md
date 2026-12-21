@@ -476,7 +476,7 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Path params: `id: string` Mongo ObjectId.
 - Body: `{ role: "owner" | "admin" | "staff" | "member"; mfaCode?: string min 1; mfaMethod?: "totp" | "otp" }`. `mfaCode` and `mfaMethod` are required only when the caller has `twoFactorEnabled`. Changing a user to `member` or `owner` clears their `gymIds`; changing to `admin`/`staff` keeps them (assign scope with `PUT /users/:id/gyms`). Every change is serialized by the `og:lock:owner-role` Redis lock.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `400 INVALID_USER_OR_ROLE "Invalid user or role."`; `400 SELF_ROLE_CHANGE "You cannot change your own role."`; `403 MFA_REQUIRED "MFA verification is required for this action."`; `429 MFA_LOCKED "Too many invalid code attempts. Try again in 15 minutes."`; `403 MFA_INVALID "The verification code is invalid or has expired."`; `429 RATE_LIMITED "Another role change is in progress. Please retry."` (lock wait timed out); `404 USER_NOT_FOUND "User not found."`; `409 LAST_OWNER "The last owner cannot be demoted."`; `409 MEMBER_BANNED "Unban the member before changing their role."` and `409 MEMBER_FROZEN "End the member's freeze before changing their role."` (a banned or frozen member cannot be promoted); terminal errors.
+- Errors: common `requireRole`; `400 INVALID_USER_OR_ROLE "Invalid user or role."`; `400 SELF_ROLE_CHANGE "You cannot change your own role."`; `403 MFA_REQUIRED "MFA verification is required for this action."`; `429 MFA_LOCKED "Too many invalid code attempts. Try again in 15 minutes."`; `403 MFA_INVALID "The verification code is invalid or has expired."`; `429 RATE_LIMITED "Another role change is in progress. Please retry."` (lock wait timed out); `404 USER_NOT_FOUND "User not found."`; `409 LAST_OWNER "The last owner cannot be demoted."`; `409 MEMBER_BANNED "Unban the member before changing their role."` and `409 MEMBER_FROZEN "End the member's freeze before changing their role."` (a banned or frozen member cannot be promoted); `409 DELETION_PENDING "Resolve the member's deletion request before changing their role."`; terminal errors.
 - Rate limit: custom MFA failure lockout after `5` failures for `15` minutes per owner; no route-wide request limiter.
 - Audit-logged: yes, `role-assigned` (details `{ previousRole, newRole, mfaVerified }`; chain-level, no `gymId`).
 
@@ -640,7 +640,7 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/deletionRequests/router.ts`
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Query: `cursor?: string`; `limit?: int 1-100, default 50`; `status?: "pending" | "approved" | "rejected"`.
-- Success: `200` JSON, `Page<DeletionRequest>` (`packages/shared/src/index.ts`): `{ items: DeletionRequest[]; nextCursor: string | null }`, newest request first.
+- Success: `200` JSON, `Page<DeletionRequest>` (`packages/shared/src/index.ts`): `{ items: DeletionRequest[]; nextCursor: string | null }`, newest request first. Each row includes `erasureStartedAt: string | null`.
 - Errors: common `requireRole`; `400 INVALID_REQUEST "Invalid list query parameters."`; `400 INVALID_REQUEST "Invalid pagination cursor."`; terminal errors.
 - Rate limit: none.
 - Audit-logged: no.
@@ -650,11 +650,11 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/deletionRequests/router.ts`
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId for deletion request.
-- Behavior: besides the erasure listed in `docs/member-controls.md`, the member's payments are anonymised (`userId`, `note` and `void.reason` become null; amounts, method, gym, date, recorder and package snapshot stay) and the free-text void reason is removed from `payment-voided` audit rows.
+- Behavior: approval can start or resume erasure. The request stays pending until cleanup completes. Besides the erasure listed in `docs/member-controls.md`, the member's payments are anonymised (`userId`, `note` and `void.reason` become null; amounts, method, gym, date, recorder and package snapshot stay) and the free-text void reason is removed from `payment-voided` audit rows.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `503 DELETION_CLEANUP_FAILED "Profile photo could not be deleted from storage. Please try again."`; terminal errors.
+- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `409 DELETION_MEMBER_ONLY "Only member accounts can be deleted."`; `503 SUBSCRIPTION_BUSY`; `503 DELETION_CLEANUP_FAILED "Profile photo could not be deleted from storage. Please try again."`; terminal errors.
 - Rate limit: none.
-- Audit-logged: yes, `account-deletion-approved`.
+- Audit-logged: yes, `account-deletion-approved` once per request, with `details.deletionRequestId`.
 
 ### `POST /api/admin/deletion-requests/:id/reject`
 
@@ -662,7 +662,7 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId for deletion request.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; terminal errors.
+- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `409 DELETION_IN_PROGRESS "Account deletion is already in progress."`; terminal errors.
 - Rate limit: none.
 - Audit-logged: yes, `account-deletion-rejected`.
 
@@ -893,7 +893,7 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 
 - Source: `apps/api/src/features/me/deletionRequestRouter.ts`
 - Auth: `requireRole("owner", "admin", "staff", "member")`; `mustChangePassword` gate applies.
-- Params/body: none.
+- Params/body: none. Withdrawal is available until erasure starts.
 - Success: `200` JSON `{ ok: true }`.
 - Errors: common `requireRole`; `404 DELETION_NOT_PENDING "No pending deletion request was found."`; terminal errors.
 - Rate limit: none.

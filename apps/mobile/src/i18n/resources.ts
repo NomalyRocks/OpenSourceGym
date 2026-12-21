@@ -171,6 +171,10 @@ const tr = {
     "Salon konumunda görünmüyorsunuz. Geçiş yalnızca salonda yapılabilir.",
   "The turnstile is offline. Please contact reception.":
     "Turnike bağlantısı yok. Lütfen resepsiyona başvurun.",
+  "Account deletion is already in progress.":
+    "Hesap silme işlemi zaten devam ediyor.",
+  "Resolve the member's deletion request before changing their role.":
+    "Üyenin rolünü değiştirmeden önce silme talebini sonuçlandırın.",
   "Only member accounts can create a deletion request.":
     "Yalnızca üye hesapları silme talebi oluşturabilir.",
   "You already have a pending deletion request.":

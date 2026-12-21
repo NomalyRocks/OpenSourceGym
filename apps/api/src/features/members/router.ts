@@ -11,6 +11,7 @@ import type {
 import { auth } from "../../auth/auth.js";
 import { sendApiError } from "../../core/apiError.js";
 import {
+  db,
   toObjectId,
   userCollection,
   type UserDocument,
@@ -227,7 +228,7 @@ type RoleChange =
   | { status: "ok"; previous: UserDocument }
   | { status: "not-found" | "last-owner" | "busy" }
   /** A banned or frozen member cannot be promoted: the unban/unfreeze routes only accept members */
-  | { status: "banned" | "frozen" };
+  | { status: "banned" | "frozen" | "deletion-pending" };
 
 /**
  * Applies a role change. Every change is serialized through one Redis lock: the
@@ -257,6 +258,15 @@ async function changeUserRole(
     // Best-effort: the ban and freeze routes check the role before taking their
     // locks, so a ban or freeze written concurrently with this check is missed.
     if ((current.role ?? "member") === "member" && role !== "member") {
+      if (
+        await db
+          .collection("deletion_requests")
+          .findOne(
+            { userId: targetId, status: "pending" },
+            { projection: { _id: 1 } },
+          )
+      )
+        return { status: "deletion-pending" };
       if (current.ban) return { status: "banned" };
       if (await findOpenFreeze(targetId)) return { status: "frozen" };
     }
@@ -397,6 +407,15 @@ membersRouter.post(
         409,
         "MEMBER_FROZEN",
         "End the member's freeze before changing their role.",
+      );
+      return;
+    }
+    if (change.status === "deletion-pending") {
+      sendApiError(
+        res,
+        409,
+        "DELETION_PENDING",
+        "Resolve the member's deletion request before changing their role.",
       );
       return;
     }

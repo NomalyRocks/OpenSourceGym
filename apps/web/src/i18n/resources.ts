@@ -478,6 +478,12 @@ const tr = {
     "Çok fazla fotoğraf işlemi yaptınız. Lütfen biraz bekleyin.",
   "The profile photo service is currently unavailable.":
     "Profil fotoğrafı hizmeti şu anda kullanılamıyor.",
+  "Deletion incomplete": "Silme tamamlanmadı",
+  "Retry deletion": "Silmeyi yeniden dene",
+  "Account deletion is already in progress.":
+    "Hesap silme işlemi zaten devam ediyor.",
+  "Resolve the member's deletion request before changing their role.":
+    "Üyenin rolünü değiştirmeden önce silme talebini sonuçlandırın.",
   "Only member accounts can create a deletion request.":
     "Yalnızca üye hesapları silme talebi oluşturabilir.",
   "You already have a pending deletion request.":

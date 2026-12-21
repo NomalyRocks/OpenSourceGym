@@ -1096,7 +1096,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Approve account deletion request",
         ...requiredRole(
           "owner",
-          "Atomically claims the pending request and permanently deletes user data",
+          "Starts or retries permanent member data erasure. Approval is recorded after all cleanup completes.",
         ),
         requestParams: { path: idPathParams },
         responses: protectedResponses({
@@ -1112,7 +1112,10 @@ export const openApiDocument: OpenApiDocument = createDocument({
         tags: ["admin"],
         operationId: "rejectDeletionRequest",
         summary: "Reject account deletion request",
-        ...requiredRole("owner", "Rejects a pending account deletion request"),
+        ...requiredRole(
+          "owner",
+          "Rejects a pending request if erasure has not started (409 DELETION_IN_PROGRESS otherwise)",
+        ),
         requestParams: { path: idPathParams },
         responses: protectedResponses({
           "200": jsonResponse("Request rejected", okSchema),
@@ -1451,7 +1454,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Withdraw account deletion request",
         ...requiredRole(
           "admin | staff | member",
-          "Removes the signed-in user's pending deletion request",
+          "Removes the signed-in user's pending deletion request if erasure has not started",
         ),
         responses: protectedResponses({
           "200": jsonResponse("Request withdrawn", okSchema),

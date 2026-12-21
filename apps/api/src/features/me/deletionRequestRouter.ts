@@ -104,6 +104,7 @@ deletionRequestRouter.delete(
     const result = await db.collection("deletion_requests").deleteOne({
       userId: new ObjectId(req.user.id),
       status: "pending",
+      erasureStartedAt: null,
     });
     if (result.deletedCount === 0) {
       sendApiError(

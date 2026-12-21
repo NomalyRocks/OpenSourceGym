@@ -564,6 +564,7 @@ export const deletionRequestSchema = withId(
     name: z.string(),
     requestedAt: isoDateTimeSchema,
     status: z.enum(["pending", "approved", "rejected"]),
+    erasureStartedAt: isoDateTimeSchema.nullable(),
     resolvedAt: isoDateTimeSchema.nullable(),
     resolvedBy: z.string().nullable(),
     requestedBy: z

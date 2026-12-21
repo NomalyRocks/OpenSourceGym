@@ -1,9 +1,37 @@
 import type { DeviceDirection, GateRejectCode } from "@opengym/shared";
-import { db } from "../../core/db.js";
+import { ObjectId } from "mongodb";
+import {
+  db,
+  isDuplicateKeyError,
+  toObjectId,
+  userCollection,
+} from "../../core/db.js";
 import { redis } from "../../core/redis.js";
 
 const QUEUE_KEY = "og:entry-events";
 const DEAD_LETTER_KEY = "og:entry-events:dead";
+
+// Redis runs this script without interleaving pushes or pops, so each
+// replacement keeps its original position and malformed payloads are untouched.
+const SCRUB_QUEUED_EVENTS = `
+for _, key in ipairs(KEYS) do
+  for i, raw in ipairs(redis.call('lrange', key, 0, -1)) do
+    local ok, event = pcall(cjson.decode, raw)
+    if ok and type(event) == 'table' and event.userId == ARGV[1] then
+      event.userId = cjson.null
+      event.memberName = cjson.null
+      redis.call('lset', key, i - 1, cjson.encode(event))
+    end
+  end
+end
+`;
+
+export async function scrubQueuedEntryEvents(userId: string): Promise<void> {
+  await redis.eval(SCRUB_QUEUED_EVENTS, {
+    keys: [QUEUE_KEY, DEAD_LETTER_KEY],
+    arguments: [userId],
+  });
+}
 
 export interface EntryEventInput {
   /** Gym the scanned device belongs to; null when the scan never resolved a device */
@@ -45,6 +73,25 @@ export function enqueueEntryEvent(ev: EntryEventInput): void {
     at: ev.at.toISOString(),
   });
   redis.lPush(QUEUE_KEY, serialized).catch(console.error);
+}
+
+type QueuedEvent = Omit<EntryEventInput, "at"> & { at: string };
+
+const anonymousMember = { userId: null, memberName: null };
+
+async function userExists(userId: ObjectId): Promise<boolean> {
+  return Boolean(
+    await userCollection().findOne({ _id: userId }, { projection: { _id: 1 } }),
+  );
+}
+
+async function anonymizeDeletedMember(
+  event: QueuedEvent,
+  userId: ObjectId | null,
+): Promise<QueuedEvent> {
+  return userId && !(await userExists(userId))
+    ? { ...event, ...anonymousMember }
+    : event;
 }
 
 const RETRY_DELAY_MS = 1000;
@@ -92,16 +139,19 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
         }
         const raw = result.element;
 
-        let parsed: EntryEventInput & { at: string };
+        let parsed: QueuedEvent;
         try {
-          parsed = JSON.parse(raw) as EntryEventInput & { at: string };
+          parsed = JSON.parse(raw) as QueuedEvent;
+          if (!parsed || typeof parsed.at !== "string") {
+            throw new Error("Queued entry event has no timestamp.");
+          }
         } catch (err) {
           // Do not log raw: the content may contain member identity data (PII)
           console.error("unparseable entry event skipped:", err);
           continue;
         }
 
-        await writeEvent(raw, parsed);
+        await writeEvent(parsed);
       } catch (err) {
         if (stopping) break;
         console.error("entry event consumer failed; retrying:", err);
@@ -113,45 +163,63 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
 
   // An event that cannot be persisted must not return to the queue head forever:
   // one bad record would stop the entire turnstile event stream.
-  async function writeEvent(
-    raw: string,
-    parsed: EntryEventInput & { at: string },
-  ): Promise<void> {
-    for (let attempt = 1; attempt <= MAX_WRITE_ATTEMPTS; attempt++) {
+  async function writeEvent(queued: QueuedEvent): Promise<void> {
+    const id = new ObjectId();
+    const userId = queued.userId ? toObjectId(queued.userId) : null;
+    const events = db.collection("entry_events");
+    let event = queued;
+    let inserted = false;
+
+    for (let attempt = 1; ; attempt++) {
       try {
-        await db
-          .collection("entry_events")
-          .insertOne({ ...parsed, at: new Date(parsed.at) });
-        return;
-      } catch (err) {
-        console.error(
-          `entry event write failed (attempt ${attempt}/${MAX_WRITE_ATTEMPTS}):`,
-          err,
-        );
-        if (stopping) {
-          // Shutting down: return the event to the queue to avoid losing it
-          await redis.lPush(QUEUE_KEY, raw).catch(console.error);
-          return;
+        if (!inserted) {
+          event = await anonymizeDeletedMember(event, userId);
+          try {
+            await events.insertOne({
+              ...event,
+              _id: id,
+              at: new Date(event.at),
+            });
+          } catch (error) {
+            // A previous attempt may have committed before its response was lost.
+            if (!isDuplicateKeyError(error)) throw error;
+          }
+          inserted = true;
         }
+        // Erasure deletes the user before scrubbing events. This covers an
+        // insert that lands after its sweep has already passed.
+        if (userId && !(await userExists(userId))) {
+          await events.updateOne({ _id: id }, { $set: anonymousMember });
+        }
+        return;
+      } catch (error) {
+        console.error("Entry event persistence failed; retrying:", error);
+        if (stopping || (!inserted && attempt >= MAX_WRITE_ATTEMPTS)) break;
         await wait(RETRY_DELAY_MS);
       }
     }
-    console.error("entry event moved to the dead-letter list");
-    await redis.lPush(DEAD_LETTER_KEY, raw).catch(console.error);
+
+    // A failed post-insert check must never queue a second copy of the row.
+    if (inserted) return;
+    try {
+      event = await anonymizeDeletedMember(event, userId);
+    } catch (error) {
+      // Unavailable storage does not establish that the account was deleted.
+      console.error("Entry event fallback could not check the member:", error);
+    }
+    if (!stopping) console.error("Entry event moved to the dead-letter list");
+    await redis.lPush(
+      stopping ? QUEUE_KEY : DEAD_LETTER_KEY,
+      JSON.stringify(event),
+    );
   }
 
   return {
     async stop() {
       stopping = true;
-      // quit() tries to send a server command; while Redis is unreachable it can
-      // hang indefinitely and block shutdown. Wait briefly, then sever the socket
-      // with destroy()—shutdown must be most reliable when Redis is unhealthy.
-      await Promise.race([consumer.quit().catch(() => {}), wait(2000)]);
-      try {
-        consumer.destroy();
-      } catch {
-        // Fine if already closed
-      }
+      // QUIT can sit behind BRPOP. Disconnect so a stopped consumer cannot
+      // take the next event while waiting to shut down.
+      if (consumer.isOpen) consumer.destroy();
       await Promise.race([loop, wait(2000)]);
     },
     isHealthy() {

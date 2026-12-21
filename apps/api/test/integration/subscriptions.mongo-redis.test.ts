@@ -161,6 +161,12 @@ test(
 
       const testGymId = new ObjectId();
       const sequentialUser = new ObjectId();
+      await database.collection("user").insertOne({
+        _id: sequentialUser,
+        email: `${sequentialUser.toHexString()}@example.com`,
+        name: "Sequential member",
+        role: "member",
+      });
       await subscriptions.insertOne({
         userId: sequentialUser,
         startsAt: new Date("2098-01-31T10:00:00.000Z"),

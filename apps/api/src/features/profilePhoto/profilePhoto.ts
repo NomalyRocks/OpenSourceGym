@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   DeleteObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
@@ -8,7 +9,11 @@ import { ObjectId } from "mongodb";
 import sharp from "sharp";
 import { userCollection } from "../../core/db.js";
 import { env } from "../../core/env.js";
-import { acquireLock, redis, releaseLock } from "../../core/redis.js";
+import { redis } from "../../core/redis.js";
+import {
+  SubscriptionLockTimeoutError,
+  withRedisLock,
+} from "../subscriptions/subscriptions.js";
 
 const MAX_INPUT_PIXELS = 40_000_000;
 const PROFILE_PHOTO_SIZE = 1024;
@@ -195,20 +200,22 @@ async function deleteProfilePhotoObject(key: string): Promise<void> {
 
 async function withProfilePhotoLock<T>(
   userId: string,
-  operation: () => Promise<T>,
+  operation: (assertOwned: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
-  const key = `og:lock:profile-photo:${userId}`;
-  const token = randomUUID();
-  if (!(await acquireLock(key, token, PROFILE_PHOTO_LOCK_TTL_MS))) {
-    throw new ProfilePhotoBusyError(
-      "Another profile photo operation is in progress.",
-    );
-  }
-
   try {
-    return await operation();
-  } finally {
-    await releaseLock(key, token);
+    return await withRedisLock(
+      `og:lock:profile-photo:${userId}`,
+      PROFILE_PHOTO_LOCK_TTL_MS,
+      0,
+      operation,
+    );
+  } catch (error) {
+    if (error instanceof SubscriptionLockTimeoutError) {
+      throw new ProfilePhotoBusyError(
+        "Another profile photo operation is in progress.",
+      );
+    }
+    throw error;
   }
 }
 
@@ -236,7 +243,7 @@ export async function storeUserProfilePhoto(
   await enforceProfilePhotoRateLimit(userId);
   const processed = await processProfilePhoto(input, contentType);
 
-  return withProfilePhotoLock(userId, async () => {
+  return withProfilePhotoLock(userId, async (assertOwned) => {
     const users = userCollection();
     const objectId = new ObjectId(userId);
     const user = await users.findOne(
@@ -253,9 +260,11 @@ export async function storeUserProfilePhoto(
     // control: the bare key still resolves.
     const key = profilePhotoObjectKey(userId);
     const updatedAt = new Date();
+    await assertOwned();
     await putProfilePhotoObject(key, processed);
 
     try {
+      await assertOwned();
       const result = await users.updateOne(
         { _id: objectId },
         { $set: { profilePhotoKey: key, profilePhotoUpdatedAt: updatedAt } },
@@ -320,13 +329,49 @@ export async function removeUserProfilePhoto(userId: string): Promise<void> {
 export async function deleteUserProfilePhotoForAccountDeletion(
   userId: string,
 ): Promise<void> {
-  await withProfilePhotoLock(userId, async () => {
+  if (!/^[0-9a-f]{24}$/.test(userId)) {
+    throw new Error("Account deletion requires a canonical user id.");
+  }
+  const prefix = `profile-photos/${userId}/`;
+  await withProfilePhotoLock(userId, async (assertOwned) => {
     const user = await userCollection().findOne(
       { _id: new ObjectId(userId) },
       { projection: { profilePhotoKey: 1 } },
     );
-    if (user?.profilePhotoKey) {
-      await deleteProfilePhotoObject(user.profilePhotoKey);
+    if (!user?.profilePhotoKey && !Object.values(env.r2).some(Boolean)) return;
+
+    const config = getR2Config();
+    const client = getR2Client(config);
+    const keys = new Set<string>();
+    if (user?.profilePhotoKey && !user.profilePhotoKey.startsWith(prefix)) {
+      keys.add(user.profilePhotoKey);
+    }
+
+    // Finish listing before deleting so pagination sees a stable key set.
+    let token: string | undefined;
+    do {
+      await assertOwned();
+      const page = await client.send(
+        new ListObjectsV2Command({
+          Bucket: config.bucketName,
+          Prefix: prefix,
+          ContinuationToken: token,
+        }),
+      );
+      for (const { Key } of page.Contents ?? []) {
+        if (Key?.startsWith(prefix)) keys.add(Key);
+      }
+      token = page.NextContinuationToken;
+      if (page.IsTruncated && !token) {
+        throw new Error(
+          "Profile photo listing did not return a continuation token.",
+        );
+      }
+    } while (token);
+
+    for (const key of keys) {
+      await assertOwned();
+      await deleteProfilePhotoObject(key);
     }
   });
 }

@@ -707,6 +707,8 @@ export type ApiErrorCode =
   | "REMINDER_RECENTLY_SENT"
   | "NO_UPCOMING_RENEWAL"
   | "DELETION_REQUEST_NOT_FOUND"
+  | "DELETION_IN_PROGRESS"
+  | "DELETION_PENDING"
   | "DELETION_REQUEST_RESOLVED"
   | "DELETION_CLEANUP_FAILED"
   | "INVALID_PHONE_NUMBER"
@@ -985,6 +987,7 @@ export interface DeletionRequest {
   name: string;
   requestedAt: string;
   status: "pending" | "approved" | "rejected";
+  erasureStartedAt: string | null;
   resolvedAt: string | null;
   resolvedBy: string | null;
   /** Staff member who opened it on the member's behalf; null when the member did */
