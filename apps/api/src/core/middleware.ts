@@ -3,6 +3,7 @@ import { ObjectId } from "mongodb";
 import { fromNodeHeaders } from "better-auth/node";
 import type { MyProfile, Role } from "@opengym/shared";
 import { auth } from "../auth/auth.js";
+import { isSessionRevoked } from "../auth/sessions.js";
 import { sendApiError } from "./apiError.js";
 import { toObjectId, userCollection } from "./db.js";
 import {
@@ -22,6 +23,13 @@ declare global {
       user?: SessionUser;
       /** Phase 6: BetterAuth session token—used as a device-identity fallback */
       sessionToken?: string;
+      /** Server-side session identity for password changes. */
+      authSession?: {
+        id: string;
+        createdAt: Date;
+        expiresAt: Date;
+        token: string;
+      };
       /** Set by requireGymAccess: the gym addressed by the path */
       gym?: GymDoc;
     }
@@ -32,6 +40,7 @@ declare global {
 export interface AuthedRequest extends Request {
   user: SessionUser;
   sessionToken: string;
+  authSession: NonNullable<Request["authSession"]>;
 }
 
 /** Guaranteed fields on a request that has passed requireGymAccess. */
@@ -126,16 +135,17 @@ async function loadSessionUser(
     sendApiError(res, 401, "AUTH_REQUIRED", "Authentication required.");
     return null;
   }
-  req.sessionToken = session.session.token;
   // The session cache (Redis) lags behind role and flag changes; authorization
   // decisions use the current database record on every request
   const doc = await userCollection().findOne({
     _id: new ObjectId(session.user.id),
   });
-  if (!doc) {
+  if (!doc || isSessionRevoked(doc, session.session)) {
     sendApiError(res, 401, "AUTH_REQUIRED", "Authentication required.");
     return null;
   }
+  req.sessionToken = session.session.token;
+  req.authSession = session.session;
   const role = doc.role ?? "member";
   return {
     id: session.user.id,

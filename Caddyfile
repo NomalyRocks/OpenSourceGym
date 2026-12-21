@@ -8,6 +8,11 @@
 {$DOMAIN} {
 	encode zstd gzip
 
+	@auth path /api/auth /api/auth/*
+	request_body @auth {
+		max_size 65536
+	}
+
 	# The panel and the API are served from the same origin: the panel calls the
 	# API over relative paths with a cookie session. Separate subdomains would
 	# make those cookies third-party and break the session.
@@ -36,6 +41,12 @@
 
 	log {
 		output stdout
-		format console
+		format filter {
+			wrap console
+			fields {
+				request>uri regexp "[?].*$" ""
+				request>headers>Referer regexp "[?].*$" ""
+			}
+		}
 	}
 }

@@ -182,6 +182,12 @@ const tr = {
   "No pending deletion request was found.":
     "Bekleyen bir silme talebi bulunamadı.",
   "The photo can be up to 10 MB.": "Fotoğraf en fazla 10 MB olabilir.",
+  "An initial password change is not required.":
+    "İlk şifre değişikliği gerekmiyor.",
+  "The new password must differ from the current password.":
+    "Yeni şifre mevcut şifreden farklı olmalıdır.",
+  "The authentication request is too large.":
+    "Kimlik doğrulama isteği çok büyük.",
   "No photo data was provided.": "Fotoğraf verisi gönderilmedi.",
   "The selected file is not a valid photo.":
     "Seçilen dosya geçerli bir fotoğraf değil.",

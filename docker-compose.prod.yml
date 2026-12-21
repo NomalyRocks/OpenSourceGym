@@ -49,7 +49,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      MONGODB_URI: mongodb://${MONGO_USER:?MONGO_USER must be set}:${MONGO_PASSWORD:?MONGO_PASSWORD must be set}@mongo:27017/opengym?authSource=admin
+      MONGODB_URI: mongodb://${MONGO_APP_USER:?MONGO_APP_USER must be set}:${MONGO_APP_PASSWORD:?MONGO_APP_PASSWORD must be set}@mongo:27017/opengym?authSource=opengym
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET must be set}
       # Deliberately NOT `:?` required: it is needed only while no administrator
@@ -74,14 +74,13 @@ services:
       R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?R2_SECRET_ACCESS_KEY must be set}
       R2_BUCKET_NAME: ${R2_BUCKET_NAME:?R2_BUCKET_NAME must be set}
       R2_PUBLIC_BASE_URL: ${R2_PUBLIC_BASE_URL:?R2_PUBLIC_BASE_URL must be set}
-      # SMTP is optional, but LEFT EMPTY the verification codes are written to
-      # the container log instead of being e-mailed — on a real install members
-      # cannot finish signing up. Fill it in for production.
+      # Mail delivery fails in production if SMTP_HOST is unset.
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
       SMTP_FROM: ${SMTP_FROM:-OpenGym <noreply@opengym.local>}
+      SMTP_ALLOW_INSECURE: ${SMTP_ALLOW_INSECURE:-false}
     healthcheck:
       # Probes readiness rather than liveness: a container whose process is up
       # but whose Mongo/Redis connection is gone must not count as healthy.
@@ -124,8 +123,11 @@ services:
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:?MONGO_USER must be set}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:?MONGO_PASSWORD must be set}
+      MONGO_APP_USER: ${MONGO_APP_USER:?MONGO_APP_USER must be set}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?MONGO_APP_PASSWORD must be set}
     volumes:
       - mongo-data:/data/db
+      - ./docker/mongo/init-app-user.js:/docker-entrypoint-initdb.d/init-app-user.js:ro
     healthcheck:
       test:
         [

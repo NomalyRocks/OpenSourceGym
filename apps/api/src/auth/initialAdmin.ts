@@ -3,9 +3,7 @@ import { env } from "../core/env.js";
 export const INITIAL_ADMIN_EMAIL = "admin@opengym.local";
 
 /**
- * Development only. A fixed password keeps `pnpm dev` usable against an empty
- * database without any configuration, and it is worthless to an attacker
- * because a development install is not meant to be reachable.
+ * The development default keeps a local install usable against an empty database.
  */
 export const DEV_INITIAL_ADMIN_PASSWORD = "admin1234";
 
@@ -18,12 +16,7 @@ export const INITIAL_ADMIN_PASSWORD_MIN_LENGTH = 12;
 /**
  * Resolves the password the very first administrator is created with.
  *
- * Production has NO default. A shipped default would mean every fresh or reset
- * deployment briefly accepts a password published in this repository, and
- * `mustChangePassword` does not close that window: the flag guarantees the
- * password is replaced, not that the operator is the one replacing it (the
- * initial-password route is exempt from the flag by design). So an unset
- * INITIAL_ADMIN_PASSWORD fails the boot instead of seeding a known account.
+ * Production requires an operator-supplied password before creating a credential.
  */
 export function resolveInitialAdminPassword(): string {
   return resolveInitialAdminPasswordFrom({
@@ -46,8 +39,7 @@ export function resolveInitialAdminPasswordFrom({
 
   if (!supplied) {
     throw new Error(
-      "INITIAL_ADMIN_PASSWORD must be set in production: no administrator " +
-        "exists yet and this deployment ships no default bootstrap password. " +
+      "INITIAL_ADMIN_PASSWORD must be set in production to create the initial owner credential. " +
         "Generate one with `openssl rand -base64 24`, set it in the " +
         "environment, and start the API again.",
     );

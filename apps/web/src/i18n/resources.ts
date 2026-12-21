@@ -234,6 +234,12 @@ const tr = {
   "MFA was enabled.": "MFA etkinleştirildi.",
   "MFA was disabled.": "MFA devre dışı bırakıldı.",
   "The password is incorrect.": "Şifre hatalı.",
+  "An initial password change is not required.":
+    "İlk şifre değişikliği gerekmiyor.",
+  "The new password must differ from the current password.":
+    "Yeni şifre mevcut şifreden farklı olmalıdır.",
+  "The authentication request is too large.":
+    "Kimlik doğrulama isteği çok büyük.",
   "MFA QR code": "MFA QR kodu",
   "Scan the QR code above with your authenticator app (Google Authenticator, Authy, etc.).":
     "Authenticator uygulamanızla (Google Authenticator, Authy vb.) yukarıdaki QR kodu okutun.",

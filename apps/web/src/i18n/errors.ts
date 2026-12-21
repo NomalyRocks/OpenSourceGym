@@ -11,6 +11,7 @@ const codeMessages: Record<ApiErrorCode, WebTranslationKey> = {
   PHONE_ALREADY_EXISTS: "This phone number is already in use.",
   PASSWORD_CHANGE_REQUIRED: "You must change your password before continuing.",
   PAYLOAD_TOO_LARGE: "The photo can be up to 10 MB.",
+  AUTH_BODY_TOO_LARGE: "The authentication request is too large.",
   PROFILE_PHOTO_MISSING: "No photo data was provided.",
   PROFILE_PHOTO_INVALID: "The selected file is not a valid photo.",
   PROFILE_PHOTO_BUSY: "A photo operation is in progress. Please try again.",
@@ -74,6 +75,9 @@ const codeMessages: Record<ApiErrorCode, WebTranslationKey> = {
   DEVICE_NOT_FOUND: "The device was not found.",
   PASSWORD_TOO_SHORT: "The new password must be at least 8 characters.",
   CURRENT_PASSWORD_INVALID: "The password is incorrect.",
+  INITIAL_PASSWORD_CHANGE_NOT_REQUIRED:
+    "An initial password change is not required.",
+  PASSWORD_UNCHANGED: "The new password must differ from the current password.",
   SEARCH_QUERY_TOO_SHORT: "Enter at least two characters to search.",
   INVALID_USER_OR_ROLE: "Invalid user or role.",
   SELF_ROLE_CHANGE: "You cannot change your own role.",

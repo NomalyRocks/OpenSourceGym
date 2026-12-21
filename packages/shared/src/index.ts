@@ -656,6 +656,7 @@ export type ApiErrorCode =
   /** Unexpected server error — details are not exposed to the client */
   | "INTERNAL_ERROR"
   | "PAYLOAD_TOO_LARGE"
+  | "AUTH_BODY_TOO_LARGE"
   | "PROFILE_PHOTO_MISSING"
   | "PROFILE_PHOTO_INVALID"
   | "PROFILE_PHOTO_BUSY"
@@ -670,6 +671,8 @@ export type ApiErrorCode =
   | "INVALID_DIRECTION"
   | "PASSWORD_TOO_SHORT"
   | "CURRENT_PASSWORD_INVALID"
+  | "INITIAL_PASSWORD_CHANGE_NOT_REQUIRED"
+  | "PASSWORD_UNCHANGED"
   | "SEARCH_QUERY_TOO_SHORT"
   | "INVALID_USER_OR_ROLE"
   | "SELF_ROLE_CHANGE"

@@ -94,6 +94,10 @@ const jsonBody = (schema: z.ZodType): ZodOpenApiRequestBodyObject => ({
 
 const authErrorResponse = jsonResponse("Authentication error", authErrorSchema);
 const apiErrorResponse = jsonResponse("OpenGym API error", apiErrorSchema);
+const authBodyTooLargeResponse = jsonResponse(
+  "Request exceeds 64 KiB (AUTH_BODY_TOO_LARGE at the API)",
+  apiErrorSchema,
+);
 
 const protectedResponses = (
   success: Record<string, ZodOpenApiResponseObject>,
@@ -352,6 +356,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         ),
         requestBody: jsonBody(signUpRequestSchema),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("User created", signUpResponseSchema),
           "400": authErrorResponse,
           "422": authErrorResponse,
@@ -371,6 +376,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         ),
         requestBody: jsonBody(signInRequestSchema),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("Session created", signInResponseSchema),
           "401": authErrorResponse,
           "403": authErrorResponse,
@@ -388,6 +394,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
           "BetterAuth invalidates the current session cookie",
         ),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("Session ended", otpSuccessSchema),
           "401": authErrorResponse,
         },
@@ -405,6 +412,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         ),
         requestBody: jsonBody(sendOtpRequestSchema),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse(
             "Code delivery request processed",
             otpSuccessSchema,
@@ -426,6 +434,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         ),
         requestBody: jsonBody(verifyEmailOtpRequestSchema),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("Email verified", verifyEmailOtpResponseSchema),
           "400": authErrorResponse,
           "403": authErrorResponse,
@@ -440,13 +449,39 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Get current session",
         ...requiredRole(
           "none; returns a session when the session cookie is present",
-          "BetterAuth returns the current session and user record, or null",
+          "Returns the current session and user record, or null when absent or revoked",
           false,
         ),
         requestParams: { query: getSessionQuery },
         security: [{ sessionCookie: [] }, {}],
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("Session or null", getSessionResponseSchema),
+        },
+      },
+    },
+    "/api/auth/email-otp/reset-password": {
+      post: {
+        tags: ["auth"],
+        operationId: "resetPasswordWithEmailOtp",
+        summary: "Reset password with an email code",
+        description:
+          "Records a durable session cutoff and revokes existing sessions before writing the new password.",
+        requestBody: jsonBody(
+          z.object({
+            email: z.email(),
+            otp: z.string(),
+            password: z.string().min(8),
+          }),
+        ),
+        responses: {
+          "200": jsonResponse(
+            "Password reset",
+            z.object({ success: z.literal(true) }),
+          ),
+          "400": authErrorResponse,
+          "413": authBodyTooLargeResponse,
+          "429": authErrorResponse,
         },
       },
     },
@@ -457,12 +492,14 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Change initial sign-in password",
         ...requiredRole(
           "owner | admin | staff | member",
-          "Completes the mandatory initial password change",
+          "Requires mustChangePassword to be true and a different new password. Reserves up to five verification attempts in 15 minutes. Success clears the counter and revokes other sessions while preserving this one.",
         ),
         requestBody: jsonBody(initialPasswordRequestSchema),
         responses: protectedResponses({
           "200": jsonResponse("Password changed", okSchema),
-          "400": apiErrorResponse,
+          "400": jsonResponse("Invalid or unchanged password", apiErrorSchema),
+          "429": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },
@@ -612,7 +649,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Change user role",
         ...requiredRole(
           "owner",
-          "Assigns a role to the target user; mfaCode and mfaMethod are required for an MFA-enabled administrator",
+          "Assignments preserve scope between admin and staff. Transitions involving owner or member clear scope. An MFA-enabled owner must supply mfaCode and mfaMethod and has five verification attempts in 15 minutes.",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(roleRequestSchema),
@@ -899,7 +936,10 @@ export const openApiDocument: OpenApiDocument = createDocument({
         tags: ["admin"],
         operationId: "setUserGyms",
         summary: "Assign an admin/staff account to gyms",
-        ...requiredRole("owner", "Replaces the account's gym scope"),
+        ...requiredRole(
+          "owner",
+          "Replaces gym scope if the target is still an admin or staff account at the time of the write.",
+        ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(setUserGymsRequestSchema),
         responses: protectedResponses({

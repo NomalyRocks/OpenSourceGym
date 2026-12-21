@@ -39,6 +39,7 @@ const betterAuthSecret = isProduction
 
 const envSchema = z.object({
   PORT: port.default(3000),
+  HOST: z.string().trim().min(1).optional(),
   // A closed set, not a free string: every production-only guard in the
   // codebase keys off an exact "production" match, so a typo such as
   // NODE_ENV=prod would silently boot a production install with development
@@ -73,6 +74,7 @@ const envSchema = z.object({
   SMTP_USER: z.string().optional(),
   SMTP_PASS: z.string().optional(),
   SMTP_FROM: z.string().default("OpenGym <noreply@opengym.local>"),
+  SMTP_ALLOW_INSECURE: z.enum(["true", "false"]).default("false"),
   // prefault: the fallback must also pass through refine (see TRUSTED_ORIGINS).
   REPORTS_TIME_ZONE: timeZone.prefault("Europe/Istanbul"),
 });
@@ -101,6 +103,7 @@ const raw = parsed.data;
 
 export const env = {
   port: raw.PORT,
+  host: raw.HOST,
   nodeEnv: raw.NODE_ENV,
   mongodbUri: raw.MONGODB_URI,
   redisUrl: raw.REDIS_URL,
@@ -123,5 +126,6 @@ export const env = {
     user: raw.SMTP_USER,
     pass: raw.SMTP_PASS,
     from: raw.SMTP_FROM,
+    allowInsecure: raw.SMTP_ALLOW_INSECURE === "true",
   },
 };

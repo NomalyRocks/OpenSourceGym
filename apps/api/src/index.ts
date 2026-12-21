@@ -1,6 +1,5 @@
 import { createServer } from "node:http";
 import express from "express";
-import { toNodeHandler } from "better-auth/node";
 import type {
   HealthResponse,
   ReadinessCheck,
@@ -10,7 +9,11 @@ import { env } from "./core/env.js";
 import { connectRedis, redis } from "./core/redis.js";
 import { db, mongoClient } from "./core/db.js";
 import { auth } from "./auth/auth.js";
-import { seedInitialAdmin } from "./auth/seed.js";
+import {
+  seedInitialAdmin,
+  warnIfUsingDefaultAdminPassword,
+} from "./auth/seed.js";
+import { boundedAuthHandler } from "./auth/http.js";
 import { ensureIndexes } from "./core/indexes.js";
 import { adminRouter } from "./features/admin/router.js";
 import { meRouter } from "./features/me/router.js";
@@ -48,7 +51,7 @@ const app = express();
 if (env.trustProxy > 0) app.set("trust proxy", env.trustProxy);
 
 // BetterAuth parses its own body; it must be mounted BEFORE express.json()
-app.all("/api/auth/{*splat}", toNodeHandler(auth));
+app.all(["/api/auth", "/api/auth/{*splat}"], boundedAuthHandler(auth.handler));
 
 app.use(express.json());
 
@@ -144,7 +147,7 @@ app.use(
     const parserErrorType = bodyParserErrorType(error);
     if (
       parserErrorType === "entity.too.large" &&
-      req.originalUrl.startsWith("/api/me/profile-photo")
+      req.path.startsWith("/api/me/profile-photo")
     ) {
       sendApiError(
         res,
@@ -159,10 +162,10 @@ app.use(
     // on `error.body` and in their message, so only the type is logged.
     if (parserErrorType) {
       console.error(
-        `request error: ${req.method} ${req.originalUrl} (${parserErrorType})`,
+        `request error: ${req.method} ${req.path} (${parserErrorType})`,
       );
     } else {
-      console.error(`request error: ${req.method} ${req.originalUrl}`, error);
+      console.error(`request error: ${req.method} ${req.path}`, error);
     }
 
     // Once response streaming starts, the body cannot change; let Express close it
@@ -201,12 +204,13 @@ async function main() {
   await connectRedis();
   await repairLegacySubscriptionOverlaps();
   await seedInitialAdmin();
+  await warnIfUsingDefaultAdminPassword();
   attachDeviceGateway(server);
   entryEventConsumer = await startEntryEventConsumer();
   reminderScheduler = startRenewalReminderScheduler();
   occupancyReaper = startOccupancyReaper();
   freezeReaper = startFreezeReaper();
-  server.listen(env.port, () => {
+  server.listen(env.port, env.host, () => {
     console.log(`opengym-api listening on :${env.port}`);
   });
 }

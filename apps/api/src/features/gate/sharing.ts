@@ -10,6 +10,7 @@ import {
 import { redis } from "../../core/redis.js";
 import { logAudit } from "../../core/audit.js";
 import { revokeUserSessions } from "../../auth/sessions.js";
+import { withAccountMutation } from "../../core/accountLifecycle.js";
 
 // Phase 6—account-sharing detection defaults (overridable by settings.sharing).
 // This module MUST NOT import anything beyond sharing.ts, sessions.ts, audit.ts,
@@ -101,7 +102,7 @@ export async function recordSharingSignal(
       // block for the FIRST TIME (NX succeeded); otherwise every new signal in
       // the same window would trigger it repeatedly
       if (acquired === "OK") {
-        await revokeUserSessions(actor.id);
+        await withAccountMutation(actor.id, () => revokeUserSessions(actor.id));
         await logAudit(
           actor,
           "account-sharing-blocked",

@@ -47,6 +47,8 @@ export interface UserDocument {
   /** Gym scope of admin/staff accounts (hex ObjectId strings); empty for owner and member */
   gymIds?: string[];
   mustChangePassword?: boolean;
+  sessionsValidAfter?: Date;
+  sessionsValidAfterSessionId?: string;
   twoFactorEnabled?: boolean;
   /** A non-expiring write registration and the durable account erasure claim. */
   lifecycleOperation?: string;

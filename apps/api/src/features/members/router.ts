@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import { ObjectId } from "mongodb";
 import { fromNodeHeaders } from "better-auth/node";
+import { isAPIError } from "better-auth/api";
 import { z } from "zod";
 import type {
   PublicUser,
@@ -14,6 +15,8 @@ import type {
   UserDirectoryPage,
 } from "@opengym/shared";
 import { auth } from "../../auth/auth.js";
+import { reserveAuthAttempt } from "../../auth/authStorage.js";
+import { isSessionRevoked, revokeUserSessions } from "../../auth/sessions.js";
 import { sendApiError } from "../../core/apiError.js";
 import {
   db,
@@ -74,6 +77,17 @@ membersRouter.post(
   "/initial-password",
   requireRole("owner", "admin", "staff", "member"),
   authed(async (req, res) => {
+    const rejectCompleted = () =>
+      sendApiError(
+        res,
+        403,
+        "INITIAL_PASSWORD_CHANGE_NOT_REQUIRED",
+        "An initial password change is not required.",
+      );
+    if (!req.user.mustChangePassword) {
+      rejectCompleted();
+      return;
+    }
     const parsed = initialPasswordSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       sendApiError(
@@ -85,26 +99,77 @@ membersRouter.post(
       return;
     }
     const { currentPassword, newPassword } = parsed.data;
-    try {
-      await auth.api.changePassword({
-        headers: fromNodeHeaders(req.headers),
-        body: { currentPassword, newPassword, revokeOtherSessions: false },
-      });
-    } catch {
+    if (newPassword === currentPassword) {
       sendApiError(
         res,
         400,
-        "CURRENT_PASSWORD_INVALID",
-        "Current password is incorrect.",
+        "PASSWORD_UNCHANGED",
+        "The new password must differ from the current password.",
       );
       return;
     }
-    await userCollection().updateOne(
-      { _id: new ObjectId(req.user.id) },
-      { $set: { mustChangePassword: false } },
-    );
-    await logAudit(req.user, "initial-password-changed");
-    res.json({ ok: true });
+    const attemptKey = `og:initial-password-attempts:${req.user.id}`;
+    if ((await reserveAuthAttempt(redis, attemptKey, 900)) > 5) {
+      sendApiError(
+        res,
+        429,
+        "RATE_LIMITED",
+        "Too many password attempts. Try again in 15 minutes.",
+      );
+      return;
+    }
+    try {
+      await withAccountMutation(req.user.id, async (current) => {
+        if (isSessionRevoked(current, req.authSession)) {
+          sendApiError(res, 401, "AUTH_REQUIRED", "Authentication required.");
+          return;
+        }
+        if (!current.mustChangePassword) {
+          rejectCompleted();
+          return;
+        }
+        try {
+          await auth.api.changePassword({
+            headers: fromNodeHeaders(req.headers),
+            body: { currentPassword, newPassword },
+          });
+        } catch (error) {
+          if (!isAPIError(error) || error.body?.code !== "INVALID_PASSWORD")
+            throw error;
+          sendApiError(
+            res,
+            400,
+            "CURRENT_PASSWORD_INVALID",
+            "Current password is incorrect.",
+          );
+          return;
+        }
+        await revokeUserSessions(req.user.id, req.authSession);
+        await redis.del(attemptKey);
+        await userCollection().updateOne(
+          { _id: current._id, mustChangePassword: true },
+          { $set: { mustChangePassword: false } },
+        );
+        await logAudit(req.user, "initial-password-changed");
+        res.json({ ok: true });
+      });
+    } catch (error) {
+      if (res.headersSent) throw error;
+      if (error instanceof AccountUnavailableError) {
+        sendApiError(res, 401, "AUTH_REQUIRED", "Account is no longer active.");
+        return;
+      }
+      if (error instanceof SubscriptionLockTimeoutError) {
+        sendApiError(
+          res,
+          503,
+          "SUBSCRIPTION_BUSY",
+          "A member operation is in progress. Please try again.",
+        );
+        return;
+      }
+      throw error;
+    }
   }),
 );
 
@@ -272,13 +337,19 @@ async function changeUserRole(
         if (current.ban) return { status: "banned" };
         if (await findOpenFreeze(targetId)) return { status: "frozen" };
       }
-      // Gym scope only exists for admin/staff, so it is cleared on any change to
-      // member or owner and kept otherwise (the owner re-assigns it explicitly).
+      // Only a transition between scoped roles can carry forward gym access.
+      const keepScope =
+        (current.role === "admin" || current.role === "staff") &&
+        (role === "admin" || role === "staff");
       const previous = await userCollection().findOneAndUpdate(
-        { _id: targetId, erasureRequestId: { $exists: false } },
-        role === "member" || role === "owner"
-          ? { $set: { role }, $unset: { gymIds: "" } }
-          : { $set: { role } },
+        {
+          _id: targetId,
+          role: current.role ?? { $exists: false },
+          erasureRequestId: { $exists: false },
+        },
+        keepScope
+          ? { $set: { role } }
+          : { $set: { role }, $unset: { gymIds: "" } },
       );
       return previous ? { status: "ok", previous } : { status: "not-found" };
     });
@@ -344,11 +415,9 @@ membersRouter.post(
       }
       const { mfaCode, mfaMethod } = parsedMfa.data;
 
-      // Brute-force lock: BetterAuth's HTTP rate limiter does NOT cover direct
-      // auth.api.* calls, so attempts are counted here (15 min / 5 invalid codes).
-      const mfaFailKey = `og:mfa-fail:${req.user.id}`;
-      const failCount = Number((await redis.get(mfaFailKey)) ?? 0);
-      if (failCount >= 5) {
+      // Direct BetterAuth calls need a reservation before code verification.
+      const mfaAttemptKey = `og:mfa-fail:${req.user.id}`;
+      if ((await reserveAuthAttempt(redis, mfaAttemptKey, 900)) > 5) {
         sendApiError(
           res,
           429,
@@ -368,13 +437,7 @@ membersRouter.post(
             headers,
           });
         }
-        mfaVerified = true;
-        await redis.del(mfaFailKey);
       } catch {
-        const fails = await redis.incr(mfaFailKey);
-        if (fails === 1) {
-          await redis.expire(mfaFailKey, 900);
-        }
         sendApiError(
           res,
           403,
@@ -383,6 +446,8 @@ membersRouter.post(
         );
         return;
       }
+      await redis.del(mfaAttemptKey);
+      mfaVerified = true;
     }
 
     const change = await changeUserRole(targetId, role);
@@ -462,25 +527,29 @@ membersRouter.put(
       sendApiError(res, 404, "GYM_NOT_FOUND", "One or more gyms do not exist.");
       return;
     }
-    const target = await userCollection().findOne({ _id: targetId });
-    if (!target) {
-      sendApiError(res, 404, "USER_NOT_FOUND", "User not found.");
-      return;
-    }
-    if (target.role !== "admin" && target.role !== "staff") {
-      sendApiError(
-        res,
-        400,
-        "INVALID_USER_OR_ROLE",
-        "Only admin and staff accounts have a gym scope.",
-      );
-      return;
-    }
     const canonical = gyms.map((gym) => gym._id.toHexString());
-    await userCollection().updateOne(
-      { _id: targetId },
+    const target = await userCollection().findOneAndUpdate(
+      { _id: targetId, role: { $in: ["admin", "staff"] } },
       { $set: { gymIds: canonical } },
     );
+    if (!target) {
+      if (
+        await userCollection().findOne(
+          { _id: targetId },
+          { projection: { _id: 1 } },
+        )
+      ) {
+        sendApiError(
+          res,
+          400,
+          "INVALID_USER_OR_ROLE",
+          "Only admin and staff accounts have a gym scope.",
+        );
+      } else {
+        sendApiError(res, 404, "USER_NOT_FOUND", "User not found.");
+      }
+      return;
+    }
     await logAudit(req.user, "user-gyms-assigned", targetId.toHexString(), {
       previousGymIds: target.gymIds ?? [],
       newGymIds: canonical,

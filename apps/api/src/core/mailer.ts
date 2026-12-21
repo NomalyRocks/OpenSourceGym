@@ -6,6 +6,10 @@ const transport = env.smtp.host
       host: env.smtp.host,
       port: env.smtp.port,
       secure: env.smtp.port === 465,
+      requireTLS:
+        env.nodeEnv === "production" &&
+        env.smtp.port !== 465 &&
+        !env.smtp.allowInsecure,
       auth:
         env.smtp.user && env.smtp.pass
           ? { user: env.smtp.user, pass: env.smtp.pass }

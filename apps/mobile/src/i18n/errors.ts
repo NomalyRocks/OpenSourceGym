@@ -9,6 +9,10 @@ const codeMessages = {
   INTERNAL_ERROR: "An unexpected error occurred. Please try again.",
   PASSWORD_CHANGE_REQUIRED: "You must change your password before continuing.",
   PAYLOAD_TOO_LARGE: "The photo can be up to 10 MB.",
+  AUTH_BODY_TOO_LARGE: "The authentication request is too large.",
+  INITIAL_PASSWORD_CHANGE_NOT_REQUIRED:
+    "An initial password change is not required.",
+  PASSWORD_UNCHANGED: "The new password must differ from the current password.",
   PROFILE_PHOTO_MISSING: "No photo data was provided.",
   PROFILE_PHOTO_INVALID: "The selected file is not a valid photo.",
   PROFILE_PHOTO_BUSY: "A photo operation is in progress. Please try again.",
