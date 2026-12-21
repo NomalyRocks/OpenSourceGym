@@ -366,7 +366,7 @@ subscriptionsRouter.delete(
         subscriptionId,
         (gymIds) => gymIds.every((gymId) => canAccessGym(req.user, gymId)),
         db,
-        req.user.id,
+        req.user,
       );
       switch (result.status) {
         case "not-found":

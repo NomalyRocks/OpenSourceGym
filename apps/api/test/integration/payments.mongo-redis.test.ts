@@ -601,7 +601,10 @@ test(
             },
           );
           const cancel = () =>
-            cancelScheduledSubscription(target.id, () => true, db, owner.id);
+            cancelScheduledSubscription(target.id, () => true, db, {
+              id: owner.id,
+              email: null,
+            });
           await assert.rejects(cancel, /interruption after the first shift/);
           interruptedShift.mock.restore();
 

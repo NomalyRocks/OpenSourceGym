@@ -26,16 +26,20 @@ export const erasedUsersKey = "og:erased-users";
 
 /**
  * An abandoned registration must not lock the member out of entry, payments
- * and sign-in forever. The Redis lock already excludes a live holder, so this
- * only has to outlast a write whose outcome was unknown.
+ * and sign-in forever. The clock starts when the writer exits, so this only
+ * has to outlast a write whose outcome was unknown.
  */
 export const ACCOUNT_OPERATION_STALE_MS = 5 * 60_000;
+
+/** Writers running in this process: never stale, however long they take. */
+const liveOperations = new Set<string>();
 
 /** Matches accounts without a registered mutation that could still write. */
 export const noActiveAccountOperation = () => ({
   $or: [
     { lifecycleOperation: { $exists: false } },
     {
+      lifecycleOperation: { $nin: [...liveOperations] },
       lifecycleOperationAt: {
         $lt: new Date(Date.now() - ACCOUNT_OPERATION_STALE_MS),
       },
@@ -137,40 +141,48 @@ export async function withAccountMutation<T>(
   return withUserLifecycleLock(targetId.toHexString(), async (assertOwned) => {
     const users = userCollection(database);
     const token = randomUUID();
-    const user = await users.findOneAndUpdate(
-      {
-        _id: targetId,
-        erasureRequestId: { $exists: false },
-        ...noActiveAccountOperation(),
-      },
-      { $set: { lifecycleOperation: token, lifecycleOperationAt: new Date() } },
-    );
-    if (!user) {
-      const current = await users.findOne(
-        { _id: targetId },
-        { projection: { erasureRequestId: 1 } },
-      );
-      if (!current || current.erasureRequestId)
-        throw new AccountUnavailableError();
-      throw new SubscriptionLockTimeoutError();
-    }
-    const entry = { database, user, active: true, assertOwned };
-    let retainRegistration = false;
+    const claim = noActiveAccountOperation();
+    liveOperations.add(token);
     try {
-      return await accountMutations.run([...stack, entry], () =>
-        work(user, assertOwned),
+      const user = await users.findOneAndUpdate(
+        {
+          _id: targetId,
+          erasureRequestId: { $exists: false },
+          ...claim,
+        },
+        {
+          $set: { lifecycleOperation: token, lifecycleOperationAt: new Date() },
+        },
       );
-    } catch (error) {
-      retainRegistration = mongoWriteOutcomeUnknown(error);
-      throw error;
-    } finally {
-      entry.active = false;
-      if (!retainRegistration) {
+      if (!user) {
+        const current = await users.findOne(
+          { _id: targetId },
+          { projection: { erasureRequestId: 1 } },
+        );
+        if (!current || current.erasureRequestId)
+          throw new AccountUnavailableError();
+        throw new SubscriptionLockTimeoutError();
+      }
+      const entry = { database, user, active: true, assertOwned };
+      let retainRegistration = false;
+      try {
+        return await accountMutations.run([...stack, entry], () =>
+          work(user, assertOwned),
+        );
+      } catch (error) {
+        retainRegistration = mongoWriteOutcomeUnknown(error);
+        throw error;
+      } finally {
+        entry.active = false;
         await users.updateOne(
           { _id: targetId, lifecycleOperation: token },
-          { $unset: { lifecycleOperation: "", lifecycleOperationAt: "" } },
+          retainRegistration
+            ? { $set: { lifecycleOperationAt: new Date() } }
+            : { $unset: { lifecycleOperation: "", lifecycleOperationAt: "" } },
         );
       }
+    } finally {
+      liveOperations.delete(token);
     }
   });
 }

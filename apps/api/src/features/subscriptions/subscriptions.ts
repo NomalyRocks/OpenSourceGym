@@ -11,7 +11,6 @@ import {
   db,
   gymCollection,
   isDuplicateKeyError,
-  toObjectId,
   userCollection,
 } from "../../core/db.js";
 import {
@@ -255,6 +254,8 @@ export async function finishPendingSubscriptionChanges(
     await applyCancellation(
       target,
       target.cancellation!,
+      // A recovered row omits the email: its actor may have been erased since.
+      null,
       assertOwned,
       database,
     );
@@ -264,6 +265,7 @@ export async function finishPendingSubscriptionChanges(
 async function applyCancellation(
   target: SubscriptionDocument,
   plan: CancellationPlan,
+  actorEmail: string | null,
   assertOwned: () => Promise<void>,
   database: Db,
 ): Promise<void> {
@@ -288,13 +290,6 @@ async function applyCancellation(
     );
   }
 
-  const actorId = toObjectId(plan.actorId);
-  const actor = actorId
-    ? await userCollection(database).findOne(
-        { _id: actorId },
-        { projection: { email: 1 } },
-      )
-    : null;
   const details = {
     subscriptionId: target._id.toHexString(),
     startsAt: target.startsAt.toISOString(),
@@ -309,7 +304,7 @@ async function applyCancellation(
   for (const row of plan.auditRows) {
     await assertOwned();
     await logAudit(
-      { id: plan.actorId, email: actor?.email ?? null },
+      { id: plan.actorId, email: actorEmail },
       "subscription-cancelled",
       target.userId.toHexString(),
       details,
@@ -332,7 +327,7 @@ export async function cancelScheduledSubscription(
   id: ObjectId,
   canAccessGyms: (gymIds: string[]) => boolean,
   database: Db = db,
-  actorId = "system",
+  actor: { id: string; email: string | null } = { id: "system", email: null },
 ): Promise<CancelSubscriptionResult> {
   const collection = subscriptionCollection(database);
   const preview = await collection.findOne(
@@ -380,7 +375,7 @@ export async function cancelScheduledSubscription(
           .sort({ startsAt: 1, endsAt: 1, _id: 1 })
           .toArray();
         plan = {
-          actorId,
+          actorId: actor.id,
           auditRows: (gyms.length ? gyms : [null]).map((gymId) => ({
             gymId,
             id: new ObjectId(),
@@ -415,7 +410,13 @@ export async function cancelScheduledSubscription(
             return { status: "started" };
           throw new SubscriptionLockTimeoutError();
         }
-        await applyCancellation(target, plan, assertOwned, database);
+        await applyCancellation(
+          target,
+          plan,
+          actor.email,
+          assertOwned,
+          database,
+        );
       }
 
       const shifted = await collection

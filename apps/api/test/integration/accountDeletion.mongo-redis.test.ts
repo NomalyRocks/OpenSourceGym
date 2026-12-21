@@ -1158,7 +1158,9 @@ test(
               await events.countDocuments({ deviceId: "already-written" }),
               1,
             );
-            assert.deepEqual(await redis.lRange(dead, 0, -1), ["malformed"]);
+            assert.deepEqual(await redis.lRange(dead, 0, -1), [
+              JSON.stringify({ undecodableBytes: "malformed".length }),
+            ]);
           } finally {
             await consumer.stop();
             await redis.del([queue, processing, dead]);
@@ -1775,6 +1777,21 @@ test(
             (await users.findOne({ _id: member.oid }))?.lifecycleOperation,
             undefined,
           );
+
+          // A writer still running here is never treated as abandoned.
+          await lifecycle.withAccountMutation(member.id, async () => {
+            await users.updateOne(
+              { _id: member.oid },
+              { $set: { lifecycleOperationAt: new Date(0) } },
+            );
+            assert.equal(
+              await users.countDocuments({
+                _id: member.oid,
+                ...lifecycle.noActiveAccountOperation(),
+              }),
+              0,
+            );
+          });
 
           // A restart releases a recent registration at once.
           await abandon(new Date());

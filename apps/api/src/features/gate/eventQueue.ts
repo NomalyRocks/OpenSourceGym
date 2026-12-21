@@ -283,7 +283,12 @@ export async function startEntryEventConsumer(): Promise<EntryEventConsumer> {
             typeof parsed?.eventId === "string" && parsed.eventId
               ? parsed.eventId
               : undefined;
-          await finishProcessing(raw, eventId, raw);
+          // The erasure scrub cannot read undecodable text, so keep none of it.
+          await finishProcessing(
+            raw,
+            eventId,
+            parsed ? raw : JSON.stringify({ undecodableBytes: raw.length }),
+          );
           continue;
         }
 

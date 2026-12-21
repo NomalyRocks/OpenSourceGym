@@ -19,6 +19,7 @@ import { markOutsideEverywhere } from "../gyms/occupancy.js";
 import { anonymisePaymentsForUser } from "../payments/payments.js";
 import { deleteUserProfilePhotoForAccountDeletion } from "../profilePhoto/profilePhoto.js";
 import {
+  finishPendingSubscriptionChanges,
   subscriptionUserLockKey,
   SubscriptionLockTimeoutError,
   USER_LOCK_LEASE_MS,
@@ -166,6 +167,9 @@ export async function eraseAccount(
           }
 
           if (!(await sweepPhotos(userId))) return "photo-failed";
+          // The periods erased below carry the plan of an interrupted
+          // cancellation, including the audit rows it still owes.
+          await finishPendingSubscriptionChanges(targetId, assertOwned);
           await assertOwned();
           await eraseRelatedData(
             targetId,

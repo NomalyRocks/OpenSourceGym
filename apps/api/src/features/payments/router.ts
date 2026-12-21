@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { Payment, PaymentResult, Subscription } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
 import { logAudit, logAuditPerGym } from "../../core/audit.js";
-import { db, toObjectId, userCollection } from "../../core/db.js";
+import { db, toObjectId } from "../../core/db.js";
 import {
   accountMutationFor,
   authed,
@@ -111,13 +111,9 @@ paymentsRouter.get(
   }),
 );
 
-async function paymentAuditActor(actorId: string, caller: SessionUser) {
-  if (actorId === caller.id) return caller;
-  const id = toObjectId(actorId);
-  const user = id
-    ? await userCollection().findOne({ _id: id }, { projection: { email: 1 } })
-    : null;
-  return { id: actorId, email: user?.email ?? null };
+/** A repaired row omits the email: its actor may have been erased since. */
+function paymentAuditActor(actorId: string, caller: SessionUser) {
+  return actorId === caller.id ? caller : { id: actorId, email: null };
 }
 
 async function hasLegacyPaymentAudit(
@@ -185,7 +181,7 @@ paymentsRouter.post(
         async (payment, standing) => {
           if (await hasLegacyPaymentAudit(payment, "payment-recorded")) return;
           await logAudit(
-            await paymentAuditActor(payment.recordedBy, req.user),
+            paymentAuditActor(payment.recordedBy, req.user),
             "payment-recorded",
             payment.userId ?? undefined,
             {
@@ -309,7 +305,7 @@ paymentsRouter.post(
             )
               return;
             await logAudit(
-              await paymentAuditActor(voided.void.by, req.user),
+              paymentAuditActor(voided.void.by, req.user),
               "payment-voided",
               voided.userId ?? undefined,
               {

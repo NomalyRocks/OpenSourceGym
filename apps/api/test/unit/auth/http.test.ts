@@ -61,9 +61,10 @@ test("auth body limit", { timeout: 15_000 }, async (t) => {
     await t.test("rejects an oversized declared length unread", async () => {
       const before = calls;
       const size = 64 * 1024 + 1;
-      const result = await send("POST", [], size).catch(() => null);
+      const result = await send("POST", [], size);
+      assert.equal(result.status, 413);
+      assert.equal(JSON.parse(result.body).code, "AUTH_BODY_TOO_LARGE");
       assert.equal(calls, before);
-      if (result) assert.equal(result.status, 413);
     });
 
     await t.test("bounds a chunked body without a length", async () => {
