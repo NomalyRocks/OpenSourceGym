@@ -103,12 +103,13 @@ test(
     );
 
     await t.test(
-      "an existing persistent counter does not gain an expiry",
+      "an existing persistent counter gains an expiry on the next attempt",
       async () => {
         const key = newKey();
         await first.set(key, "0");
         assert.equal(await storage.increment(key, 60), 1);
-        assert.equal(await first.pTTL(key), -1);
+        const ttl = await first.pTTL(key);
+        assert.ok(ttl > 0 && ttl <= 60_000, `Unexpected TTL: ${ttl}`);
       },
     );
 

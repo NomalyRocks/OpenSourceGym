@@ -1450,21 +1450,25 @@ test(
             .findOne({ subscriptionId: period.insertedId });
           assert.ok(paymentBefore);
           const auditPause = pausePoint();
+          const update = Collection.prototype.updateOne;
           sub.mock.method(
             Collection.prototype,
-            "insertOne",
+            "updateOne",
             async function (
               this: Collection,
-              ...args: Parameters<typeof insert>
+              ...args: Parameters<typeof update>
             ) {
+              const change = args[1] as {
+                $setOnInsert?: { action?: string };
+              };
               if (
                 this.collectionName === "audit_logs" &&
-                args[0].action === "payment-voided"
+                change.$setOnInsert?.action === "payment-voided"
               ) {
                 auditPause.reached.resolve();
                 await auditPause.release.promise;
               }
-              return insert.apply(this, args);
+              return update.apply(this, args);
             },
           );
           const voiding = call(

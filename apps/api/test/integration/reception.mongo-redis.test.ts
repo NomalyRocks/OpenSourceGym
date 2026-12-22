@@ -393,7 +393,7 @@ test(
         },
       );
       await t.test(
-        "QR refusals preserve reason and queue null staffReason without code",
+        "QR refusals preserve reason and queue no staffReason or code",
         async () => {
           const refused = await call(
             member.cookie,
@@ -405,12 +405,12 @@ test(
           const queued = await redis.lRange("og:entry-events", 0, -1);
           const raw = queued.find((value) => {
             const event = JSON.parse(value);
-            return event.userId === member.id && event.source === "qr";
+            return event.userId === member.id && event.source !== "reception";
           });
           assert.ok(raw);
           const event = JSON.parse(raw);
           assert.equal(event.reason, "INVALID_QR");
-          assert.equal(event.staffReason, null);
+          assert.equal(event.staffReason ?? null, null);
           assert.equal(Object.hasOwn(event, "code"), false);
           await redis.lRem("og:entry-events", 1, raw);
         },

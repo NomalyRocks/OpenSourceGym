@@ -277,6 +277,9 @@ test(
       // reaper: a freeze past maxDays ends with exactly maxDays credited, and
       // the change is audited like a manual end
       const reapUser = new ObjectId();
+      await db
+        .collection("user")
+        .insertOne({ _id: reapUser, email: `${reapUser}@example.com` });
       const reapRunning = periodOf(reapUser, -50, 10);
       await subscriptions.insertOne(reapRunning);
       await openFreeze(reapUser, -40);

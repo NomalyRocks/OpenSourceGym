@@ -68,6 +68,7 @@ test(
       { packagesRouter },
       { deletionRequestsRouter },
       { subscriptionsRouter },
+      { userLifecycleLockKey },
     ] = await Promise.all([
       import("../../src/core/db.js"),
       import("../../src/core/redis.js"),
@@ -85,6 +86,7 @@ test(
       import("../../src/features/packages/router.js"),
       import("../../src/features/deletionRequests/router.js"),
       import("../../src/features/subscriptions/router.js"),
+      import("../../src/core/accountLifecycle.js"),
     ]);
 
     const app = express();
@@ -952,7 +954,7 @@ test(
               return originalUpdate.apply(this, args);
             },
           );
-          const key = subscriptionUserLockKey(userId.toHexString());
+          const key = userLifecycleLockKey(userId.toHexString());
           const attempted = signal();
           const originalSet = redis.set;
           t.mock.method(
@@ -1253,7 +1255,8 @@ test(
             assert.equal(payment.userId, null);
             assert.equal(payment.note, null);
             assert.equal(payment.recordedBy, "staff-9");
-            assert.equal(payment.packageName, "Test package");
+            // Custom package names are free text and can identify the member.
+            assert.equal(payment.packageName, "Custom subscription");
             assert.equal(payment.gymId, anonGym);
             assert.equal(payment.currency, "TRY");
           }

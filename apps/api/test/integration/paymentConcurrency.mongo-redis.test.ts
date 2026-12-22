@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
-import { Collection, ObjectId } from "mongodb";
+import { ObjectId } from "mongodb";
 import type { Subscription } from "@opengym/shared";
 import type { SaleSnapshot } from "../../src/features/subscriptions/subscriptions.js";
 
@@ -53,6 +53,7 @@ test(
       { createServer },
       { auth },
       { paymentsRouter },
+      { userLifecycleLockKey },
     ] = await Promise.all([
       import("../../src/core/db.js"),
       import("../../src/core/redis.js"),
@@ -65,6 +66,7 @@ test(
       import("node:http"),
       import("../../src/auth/auth.js"),
       import("../../src/features/payments/router.js"),
+      import("../../src/core/accountLifecycle.js"),
     ]);
 
     const app = express();
@@ -134,8 +136,8 @@ test(
       userId: ObjectId,
       first: () => Promise<T>,
       second: () => Promise<U>,
+      key = subscriptionUserLockKey(userId.toHexString()),
     ): Promise<[T, U]> {
-      const key = subscriptionUserLockKey(userId.toHexString());
       const acquired = signal();
       const waiting = signal();
       const release = signal();
@@ -217,40 +219,25 @@ test(
           assert.ok(cookie);
           const userId = new ObjectId();
           const id = await createPeriod(userId);
-          const bothUpdating = signal();
-          let arrivals = 0;
-          const originalUpdate = Collection.prototype.findOneAndUpdate;
-          t.mock.method(
-            Collection.prototype,
-            "findOneAndUpdate",
-            async function (
-              this: Collection,
-              ...args: Parameters<typeof originalUpdate>
-            ) {
-              if (
-                this.collectionName === "subscriptions" &&
-                id.equals(args[0]._id)
-              ) {
-                if (++arrivals === 2) bothUpdating.resolve();
-                await bothUpdating.promise;
-              }
-              return originalUpdate.apply(this, args);
-            },
-          );
           const dates = [
             "2026-11-15T00:00:00.000Z",
             "2026-11-20T00:00:00.000Z",
           ];
-          const results = await Promise.all(
-            dates.map(async (nextPaymentDue) => {
-              const response = await fetch(`${base}/subscriptions/${id}/sale`, {
-                method: "PATCH",
-                headers: { cookie, "content-type": "application/json" },
-                body: JSON.stringify({ nextPaymentDue }),
-              });
-              assert.equal(response.status, 200);
-              return (await response.json()) as Subscription;
-            }),
+          const edit = (nextPaymentDue: string) => async () => {
+            const response = await fetch(`${base}/subscriptions/${id}/sale`, {
+              method: "PATCH",
+              headers: { cookie, "content-type": "application/json" },
+              body: JSON.stringify({ nextPaymentDue }),
+            });
+            assert.equal(response.status, 200);
+            return (await response.json()) as Subscription;
+          };
+          const results = await contend(
+            t,
+            userId,
+            edit(dates[0]!),
+            edit(dates[1]!),
+            userLifecycleLockKey(userId.toHexString()),
           );
           assert.deepEqual(
             results.map((result) => result.sale?.nextPaymentDue).sort(),
