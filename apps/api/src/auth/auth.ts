@@ -11,7 +11,7 @@ import {
   withAccountMutation,
 } from "../core/accountLifecycle.js";
 import { SubscriptionLockTimeoutError } from "../core/redisLock.js";
-import { db, userCollection } from "../core/db.js";
+import { db, userCollection, type UserDocument } from "../core/db.js";
 import { acquireLock, redis } from "../core/redis.js";
 import {
   createAuthSecondaryStorage,
@@ -21,6 +21,7 @@ import { sendMail } from "../core/mailer.js";
 import { env } from "../core/env.js";
 import { enforceSessionPolicy } from "../features/gate/sharing.js";
 import { isSessionRevoked, revokeUserSessions } from "./sessions.js";
+import { guardCredentialTransitions } from "./credentialTransitions.js";
 import {
   isInitialAdminSeedInput,
   INITIAL_ADMIN_PHONE,
@@ -88,6 +89,7 @@ const OTP_ATTEMPT_PATHS = new Set([
 function isDevTestEmail(email: string): boolean {
   return (
     env.nodeEnv === "development" &&
+    !env.allowDevLan &&
     email.toLowerCase().endsWith(DEV_TEST_EMAIL_DOMAIN)
   );
 }
@@ -183,7 +185,7 @@ async function reservePhoneForSignup(phoneE164: string): Promise<void> {
 
 async function withAuthAccount<T>(
   id: string,
-  work: () => Promise<T>,
+  work: (user: UserDocument, assertOwned: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
   try {
     return await withAccountMutation(id, work);
@@ -362,19 +364,12 @@ export const auth = betterAuth({
                     : null;
                 },
               }),
-              // BetterAuth calls this after consuming the reset proof and
-              // before writing the new password on standalone Mongo.
-              ...((ctx.path === "/reset-password" ||
-                ctx.path === "/email-otp/reset-password") && {
-                deleteUserSessions: (id: string) =>
-                  withAuthAccount(id, async () => {
-                    await revokeUserSessions(id);
-                  }),
-              }),
-              createSession: (
-                ...args: Parameters<typeof adapter.createSession>
-              ) =>
-                withAuthAccount(args[0], () => adapter.createSession(...args)),
+              ...guardCredentialTransitions(
+                adapter,
+                ctx.path,
+                withAuthAccount,
+                revokeUserSessions,
+              ),
               updateUser: (...args: Parameters<typeof adapter.updateUser>) =>
                 withAuthAccount(args[0], () => adapter.updateUser(...args)),
               updateUserByEmail: async (

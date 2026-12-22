@@ -296,6 +296,34 @@ export async function ensurePaymentIndexes(database: Db = db): Promise<void> {
   await ensureIndex(database, "payments", { gymId: 1, paidAt: -1 });
   // Anonymisation on account deletion.
   await ensureIndex(database, "payments", { userId: 1 });
+  // Durable billing audit intents leave these indexes once published.
+  await ensureIndex(
+    database,
+    "payments",
+    { userId: 1 },
+    {
+      name: "payments_pending_record_audit",
+      partialFilterExpression: { paymentAuditPending: true },
+    },
+  );
+  await ensureIndex(
+    database,
+    "payments",
+    { userId: 1 },
+    {
+      name: "payments_pending_void_audit",
+      partialFilterExpression: { "void.auditPending": true },
+    },
+  );
+  await ensureIndex(
+    database,
+    "subscriptions",
+    { userId: 1 },
+    {
+      name: "subscriptions_pending_sale_audit",
+      partialFilterExpression: { saleAuditPending: { $exists: true } },
+    },
+  );
 }
 
 /**

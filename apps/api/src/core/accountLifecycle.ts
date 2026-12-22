@@ -33,40 +33,58 @@ export const ACCOUNT_OPERATION_STALE_MS = 5 * 60_000;
 
 /** Writers running in this process: never stale, however long they take. */
 const liveOperations = new Set<string>();
+/** Local fence when Mongo cannot confirm a registration refresh or cleanup. */
+const unconfirmedOperations = new Map<string, number>();
 
 /**
- * Event registrations this process left behind because the write outcome was
- * unknown, with the time the attempt ended. Startup clears all others.
+ * Event registrations this process left behind because a write or cleanup
+ * was not confirmed. Startup clears these along with prior registrations.
  */
-const abandonedEventWrites = new Map<string, number>();
+const abandonedEventWrites = new Map<
+  string,
+  { owner: string; endedAt: number }
+>();
+
+function staleEventWriteTokens(owner?: string): string[] {
+  const cutoff = Date.now() - ACCOUNT_OPERATION_STALE_MS;
+  return [...abandonedEventWrites]
+    .filter(
+      ([, attempt]) =>
+        attempt.endedAt < cutoff &&
+        (owner === undefined || owner === attempt.owner),
+    )
+    .map(([token]) => token);
+}
 
 /**
  * Matches accounts whose only event registrations, if any, are abandoned.
- * Listing the stale tokens, not the live ones, keeps a registration added
- * after this filter is built blocking.
+ * A fresh attempt always registers a new token, so an earlier snapshot
+ * cannot mistake it for a stale registration.
  */
-export const noActiveAccountEventWrite = () => {
-  const cutoff = Date.now() - ACCOUNT_OPERATION_STALE_MS;
-  const stale = [...abandonedEventWrites]
-    .filter(([, endedAt]) => endedAt < cutoff)
-    .map(([token]) => token);
-  return {
-    lifecycleEventWrites: { $not: { $elemMatch: { $nin: stale } } },
-  };
-};
+export const noActiveAccountEventWrite = () => ({
+  lifecycleEventWrites: {
+    $not: { $elemMatch: { $nin: staleEventWriteTokens() } },
+  },
+});
 
 /** Matches accounts without a registered mutation that could still write. */
-export const noActiveAccountOperation = () => ({
-  $or: [
-    { lifecycleOperation: { $exists: false } },
-    {
-      lifecycleOperation: { $nin: [...liveOperations] },
-      lifecycleOperationAt: {
-        $lt: new Date(Date.now() - ACCOUNT_OPERATION_STALE_MS),
+export const noActiveAccountOperation = () => {
+  const cutoff = Date.now() - ACCOUNT_OPERATION_STALE_MS;
+  const blocking = [...liveOperations];
+  for (const [token, endedAt] of unconfirmedOperations) {
+    if (endedAt < cutoff) unconfirmedOperations.delete(token);
+    else blocking.push(token);
+  }
+  return {
+    $or: [
+      { lifecycleOperation: { $exists: false } },
+      {
+        lifecycleOperation: { $nin: blocking },
+        lifecycleOperationAt: { $lt: new Date(cutoff) },
       },
-    },
-  ],
-});
+    ],
+  };
+};
 
 /**
  * Drops registrations left by a previous process. Call at startup, before any
@@ -116,8 +134,13 @@ export async function withAccountEventWrite<T>(
   work: () => Promise<T>,
 ): Promise<T> {
   const users = userCollection();
-  const token = eventId.toHexString();
-  abandonedEventWrites.delete(token);
+  const owner = id.toHexString();
+  // The queue keeps its stable event ID for deduplication. This registration,
+  // in contrast, belongs to just one attempt and must never become live again.
+  const token = eventId.toHexString() + ":" + randomUUID();
+  const abandon = () => {
+    abandonedEventWrites.set(token, { owner, endedAt: Date.now() });
+  };
   try {
     const result = await users.updateOne(
       { _id: id, erasureRequestId: { $exists: false } },
@@ -125,8 +148,7 @@ export async function withAccountEventWrite<T>(
     );
     if (!result.matchedCount) throw new AccountUnavailableError();
   } catch (error) {
-    if (!(error instanceof AccountUnavailableError))
-      abandonedEventWrites.set(token, Date.now());
+    if (!(error instanceof AccountUnavailableError)) abandon();
     throw error;
   }
   let retainRegistration = false;
@@ -136,14 +158,22 @@ export async function withAccountEventWrite<T>(
     retainRegistration = mongoWriteOutcomeUnknown(error);
     throw error;
   } finally {
-    // Dropped again once the registration is removed.
-    abandonedEventWrites.set(token, Date.now());
-    if (!retainRegistration) {
-      await users.updateOne(
-        { _id: id },
-        { $pull: { lifecycleEventWrites: token } },
-      );
-      abandonedEventWrites.delete(token);
+    if (retainRegistration) {
+      abandon();
+    } else {
+      // A successful retry must not remove an earlier attempt whose outcome
+      // is still uncertain. Clean up only its own token and expired attempts.
+      const expired = staleEventWriteTokens(owner);
+      try {
+        await users.updateOne(
+          { _id: id },
+          { $pull: { lifecycleEventWrites: { $in: [token, ...expired] } } },
+        );
+        for (const stale of expired) abandonedEventWrites.delete(stale);
+      } catch (error) {
+        abandon();
+        console.error("account event registration cleanup failed:", error);
+      }
     }
   }
 }
@@ -206,20 +236,27 @@ export async function withAccountMutation<T>(
       } finally {
         entry.active = false;
         const registration = { _id: targetId, lifecycleOperation: token };
-        if (retainRegistration) {
-          // A failed refresh must not replace the original error: an outer
-          // mutation needs it to keep its own registration too.
-          await users
-            .updateOne(registration, {
+        try {
+          if (retainRegistration) {
+            await users.updateOne(registration, {
               $set: { lifecycleOperationAt: new Date() },
-            })
-            .catch((error: unknown) => {
-              console.error("account registration refresh failed:", error);
             });
-        } else {
-          await users.updateOne(registration, {
-            $unset: { lifecycleOperation: "", lifecycleOperationAt: "" },
-          });
+          } else {
+            await users.updateOne(registration, {
+              $unset: { lifecycleOperation: "", lifecycleOperationAt: "" },
+            });
+          }
+        } catch (error) {
+          // The durable marker may still carry the start time. Fence it from
+          // the end of the attempt even if Mongo cannot confirm a new time.
+          // Preserve the work's success or error, including for outer guards.
+          unconfirmedOperations.set(token, Date.now());
+          console.error(
+            retainRegistration
+              ? "account registration refresh failed:"
+              : "account registration cleanup failed:",
+            error,
+          );
         }
       }
     } finally {

@@ -13,13 +13,17 @@ import { findChainSettings, isDuplicateKeyError } from "../../core/db.js";
 import {
   subscriptionCollection,
   finishPendingSubscriptionChanges,
-  pendingCancellationFilter,
+  hasPendingSubscriptionChanges,
   SubscriptionLockTimeoutError,
   subscriptionUserLockKey,
   USER_LOCK_LEASE_MS,
   USER_LOCK_WAIT_MS,
   withRedisLock,
 } from "../subscriptions/subscriptions.js";
+import {
+  pendingCancellationFilter,
+  visibleSubscriptionFilter,
+} from "../subscriptions/subscriptionVisibility.js";
 import {
   applyFreezeCredit,
   freezeCollection,
@@ -127,7 +131,12 @@ export async function getFreezeAllowance(
     findOpenFreeze(userId),
     countFreezesInLastYear(userId, now),
     subscriptionCollection().findOne(
-      { userId, startsAt: { $lte: now }, endsAt: { $gt: now } },
+      {
+        userId,
+        startsAt: { $lte: now },
+        endsAt: { $gt: now },
+        ...visibleSubscriptionFilter,
+      },
       { projection: { _id: 1 } },
     ),
   ]);
@@ -159,7 +168,7 @@ export async function checkEntryDuringFreeze(
     .find({
       userId: new ObjectId(userId),
       endsAt: { $gt: freeze.startedAt },
-      cancellation: { $exists: false },
+      ...visibleSubscriptionFilter,
     })
     .toArray();
   return evaluateEntryWithFreezeCredit(
@@ -371,17 +380,7 @@ export async function endFreeze(
  * Throws SubscriptionLockTimeoutError when the lock stays busy.
  */
 export async function settlePendingCredit(userId: ObjectId): Promise<void> {
-  const [credit, cancellation] = await Promise.all([
-    freezeCollection().findOne(
-      { userId, endedAt: { $ne: null }, creditApplied: false },
-      { projection: { _id: 1 } },
-    ),
-    subscriptionCollection().findOne(
-      { userId, ...pendingCancellationFilter },
-      { projection: { _id: 1 } },
-    ),
-  ]);
-  if (!credit && !cancellation) return;
+  if (!(await hasPendingSubscriptionChanges(userId))) return;
   await withRedisLock(
     subscriptionUserLockKey(userId.toHexString()),
     USER_LOCK_LEASE_MS,

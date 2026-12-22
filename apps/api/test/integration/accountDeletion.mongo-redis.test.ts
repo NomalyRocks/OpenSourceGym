@@ -76,11 +76,17 @@ test(
       { membersRouter },
       { subscriptionsRouter },
       { bodyRouter },
+      { profileRouter },
       { deletionRequestRouter },
       { gateUserLifecycleLockKey },
       { enqueueEntryEvent, startEntryEventConsumer },
-      { deleteUserProfilePhotoForAccountDeletion, storeUserProfilePhoto },
+      {
+        deleteUserProfilePhotoForAccountDeletion,
+        startProfilePhotoCleanupReaper,
+        storeUserProfilePhoto,
+      },
       { resumeLegacyAccountDeletions },
+      { redactLegacyDetachedData },
       { erasedUsersKey },
       { reconcilePhoneConflictsAfterUserChange },
       { sendRenewalReminder },
@@ -100,11 +106,13 @@ test(
       import("../../src/features/members/router.js"),
       import("../../src/features/subscriptions/router.js"),
       import("../../src/features/me/bodyRouter.js"),
+      import("../../src/features/me/profileRouter.js"),
       import("../../src/features/me/deletionRequestRouter.js"),
       import("../../src/features/gate/locks.js"),
       import("../../src/features/gate/eventQueue.js"),
       import("../../src/features/profilePhoto/profilePhoto.js"),
       import("../../src/repairs/resumeLegacyAccountDeletions.js"),
+      import("../../src/repairs/redactLegacyDetachedData.js"),
       import("../../src/core/accountLifecycle.js"),
       import("../../src/repairs/phoneBackfill.js"),
       import("../../src/features/reports/renewals.js"),
@@ -125,7 +133,13 @@ test(
       memberControlsRouter,
       paymentsRouter,
     );
-    app.use("/me", bodyRouter, deletionRequestRouter, gateScanRouter);
+    app.use(
+      "/me",
+      bodyRouter,
+      profileRouter,
+      deletionRequestRouter,
+      gateScanRouter,
+    );
     const onError: ErrorRequestHandler = (error, _req, res, next) => {
       if (res.headersSent) return next(error);
       res.status(500).json({ message: String(error) });
@@ -661,6 +675,97 @@ test(
             );
           } finally {
             pageSize = 500;
+            failKey = undefined;
+            objects.clear();
+          }
+        },
+      );
+
+      await t.test(
+        "replacement durably retries an old public photo without another upload",
+        async () => {
+          const member = await createUser();
+          const previous = `profile-photos/${member.id}/previous.jpg`;
+          const unrelated = "profile-photos/someone-else/unrelated.jpg";
+          objects.add(previous);
+          objects.add(unrelated);
+          await users.updateOne(
+            { _id: member.oid },
+            { $set: { profilePhotoKey: previous } },
+          );
+          const input = await sharp({
+            create: {
+              width: 16,
+              height: 16,
+              channels: 3,
+              background: "#cccccc",
+            },
+          })
+            .jpeg()
+            .toBuffer();
+          failKey = previous;
+          const reaper = startProfilePhotoCleanupReaper();
+          try {
+            await storeUserProfilePhoto(member.id, input, "image/jpeg");
+            const user = await users.findOne({ _id: member.oid });
+            assert.ok(
+              user?.profilePhotoKey && user.profilePhotoKey !== previous,
+            );
+            assert.deepEqual(user.profilePhotoCleanupKeys, [previous]);
+            assert.ok(objects.has(previous));
+            assert.equal(await reaper.runOnce(), 0);
+            assert.ok(objects.has(previous));
+            failKey = undefined;
+            assert.equal(await reaper.runOnce(), 1);
+            assert.ok(!objects.has(previous));
+            assert.ok(objects.has(user.profilePhotoKey));
+            assert.ok(objects.has(unrelated));
+            assert.equal(await reaper.runOnce(), 0);
+          } finally {
+            await reaper.stop();
+            failKey = undefined;
+            objects.clear();
+          }
+        },
+      );
+
+      await t.test(
+        "photo removal also removes earlier orphaned keys before reporting success",
+        async () => {
+          const member = await createUser();
+          const prefix = `profile-photos/${member.id}/`;
+          const active = prefix + "current.jpg";
+          const orphan = prefix + "old.jpg";
+          const unrelated = "profile-photos/someone-else/old.jpg";
+          for (const key of [active, orphan, unrelated]) objects.add(key);
+          await users.updateOne(
+            { _id: member.oid },
+            { $set: { profilePhotoKey: active } },
+          );
+          try {
+            failKey = orphan;
+            const failed = await call(
+              member.cookie,
+              "DELETE",
+              "/me/profile-photo",
+            );
+            assert.equal(failed.status, 503);
+            assert.ok(objects.has(active));
+            assert.equal(
+              (await users.findOne({ _id: member.oid }))?.profilePhotoKey,
+              active,
+            );
+            failKey = undefined;
+            assert.equal(
+              (await call(member.cookie, "DELETE", "/me/profile-photo")).status,
+              200,
+            );
+            assert.deepEqual([...objects], [unrelated]);
+            assert.equal(
+              (await users.findOne({ _id: member.oid }))?.profilePhotoKey,
+              undefined,
+            );
+          } finally {
             failKey = undefined;
             objects.clear();
           }
@@ -2028,6 +2133,151 @@ test(
             }),
             1,
           );
+        },
+      );
+
+      await t.test(
+        "approval redacts a previously detached payment with a proven custom sale",
+        async () => {
+          const member = await createUser();
+          const requestId = await seedRequest(member);
+          const saleId = new ObjectId();
+          const payments = db.collection("payments");
+          const { insertedId } = await payments.insertOne({
+            userId: null,
+            subscriptionId: saleId,
+            requestId: randomUUID(),
+            packageName: "Private legacy label",
+            amountMinor: 8_000,
+          });
+          await audit.insertOne({
+            targetId: member.id.toUpperCase(),
+            action: "subscription-created",
+            details: { subscriptionId: saleId.toHexString(), packageId: null },
+          });
+          assert.equal((await approve(requestId)).status, 200);
+          const retained = await payments.findOne({ _id: insertedId });
+          assert.equal(retained?.packageName, "Custom subscription");
+          assert.equal(retained?.userId, null);
+          assert.equal(retained?.amountMinor, 8_000);
+        },
+      );
+
+      await t.test(
+        "startup minimization preserves catalog and active records while repairing legacy detachments",
+        async () => {
+          const member = await createUser();
+          const customSale = new ObjectId();
+          const catalogSale = new ObjectId();
+          const unknownSale = new ObjectId();
+          const documentedCustomSale = new ObjectId();
+          const payments = db.collection("payments");
+          const sale = {
+            userId: null,
+            amountMinor: 6_000,
+          };
+          const paid = await payments.insertMany([
+            {
+              ...sale,
+              subscriptionId: customSale,
+              packageName: "Private custom label",
+              requestId: randomUUID(),
+            },
+            {
+              ...sale,
+              subscriptionId: catalogSale,
+              packageName: "Catalog label",
+              requestId: randomUUID(),
+            },
+            {
+              ...sale,
+              subscriptionId: unknownSale,
+              packageName: "Historical label",
+              requestId: randomUUID(),
+            },
+            {
+              ...sale,
+              userId: member.id,
+              subscriptionId: customSale,
+              packageName: "Active member label",
+              requestId: randomUUID(),
+            },
+            {
+              ...sale,
+              subscriptionId: documentedCustomSale,
+              packageId: null,
+              packageName: "Directly proven custom label",
+              requestId: randomUUID(),
+            },
+            {
+              ...sale,
+              subscriptionId: documentedCustomSale,
+              packageId: new ObjectId(),
+              packageName: "Proven catalog label",
+              requestId: randomUUID(),
+            },
+          ]);
+          await audit.insertMany([
+            {
+              targetId: member.id,
+              action: "subscription-created",
+              details: {
+                subscriptionId: customSale.toHexString(),
+                custom: true,
+              },
+            },
+            {
+              targetId: member.id,
+              action: "subscription-created",
+              details: {
+                subscriptionId: catalogSale.toHexString(),
+                custom: false,
+                packageId: new ObjectId().toHexString(),
+              },
+            },
+          ]);
+          const passage = {
+            gymId: gymId.toHexString(),
+            distanceM: 37,
+            autoExitedGymId: gymId.toHexString(),
+            allowed: true,
+            staffReason: "Legacy reason",
+          };
+          const logged = await events.insertMany([
+            { ...passage, userId: null, memberName: null },
+            { ...passage, userId: member.id, memberName: member.name },
+            { ...passage, memberName: null },
+          ]);
+          await redactLegacyDetachedData();
+          await redactLegacyDetachedData();
+          const labels = [
+            "Custom subscription",
+            "Catalog label",
+            "Historical label",
+            "Active member label",
+            "Custom subscription",
+            "Proven catalog label",
+          ];
+          for (const [index, packageName] of labels.entries()) {
+            const row = await payments.findOne({
+              _id: paid.insertedIds[index],
+            });
+            assert.equal(row?.packageName, packageName);
+            assert.equal(row?.amountMinor, 6_000);
+          }
+          const detached = await events.findOne({ _id: logged.insertedIds[0] });
+          assert.equal(detached?.distanceM, null);
+          assert.equal(detached?.autoExitedGymId, null);
+          assert.equal(detached?.staffReason, null);
+          assert.equal(detached?.gymId, gymId.toHexString());
+          assert.equal(detached?.allowed, true);
+          for (const index of [1, 2]) {
+            const row = await events.findOne({
+              _id: logged.insertedIds[index],
+            });
+            assert.equal(row?.distanceM, 37);
+            assert.equal(row?.staffReason, "Legacy reason");
+          }
         },
       );
 

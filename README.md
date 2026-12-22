@@ -37,10 +37,10 @@ Prerequisites: Node 22+, pnpm 11, Docker.
 pnpm install
 cp .env.example .env            # set BETTER_AUTH_SECRET: openssl rand -base64 32
 docker compose up -d            # Mongo on 127.0.0.1:27018, Redis on 127.0.0.1:6380
-pnpm dev                        # API on :3000, web panel on :5173
+pnpm dev                        # API on 127.0.0.1:3000, web panel on :5173
 ```
 
-On first boot the API seeds the chain owner `admin@opengym.local` with password `admin1234` (development only) and forces a password change at first sign-in. With SMTP unset, OTP e-mails are printed to the API console.
+On first boot in loopback-only development the API defaults to the chain owner `admin@opengym.local` with password `admin1234` and forces a password change at first sign-in. With SMTP unset, OTP e-mails are printed to the API console.
 
 Member app:
 
@@ -48,6 +48,8 @@ Member app:
 pnpm mobile                     # Expo dev server
 pnpm mobile:android             # open on an Android device/emulator
 ```
+
+For a physical phone on a trusted LAN, set `DEV_ALLOW_LAN=true` and a unique `BETTER_AUTH_SECRET` (at least 32 characters) in the development environment. Set a unique `INITIAL_ADMIN_PASSWORD` of at least 12 characters if the owner credential has not been created. If the existing owner still uses the built-in password, start on loopback and change it before enabling LAN mode. Set `HOST` to the machine's LAN address to bind only there, or leave it blank to bind to all IPv4 interfaces. Point `EXPO_PUBLIC_API_URL` to `http://<LAN-IP>:3000` for the phone. If `HOST` binds only to the LAN address, set the web panel's `VITE_API_PROXY` to that URL as well.
 
 Turnstile simulator (no hardware needed):
 
@@ -63,7 +65,7 @@ MONGODB_URI=mongodb://127.0.0.1:27018/opengym-ui-demo REDIS_URL=redis://127.0.0.
   pnpm --filter @opengym/api seed:demo
 ```
 
-In development, Swagger UI is served at <http://localhost:3000/api/docs> (never in production).
+In development, Swagger UI is served at <http://127.0.0.1:3000/api/docs> by default (never in production).
 
 ## Commands
 
@@ -94,7 +96,7 @@ cp .env.production.example .env
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-`INITIAL_ADMIN_PASSWORD` is required in production — there is no default. Keep the development and production env files separate; never merge them into one.
+`INITIAL_ADMIN_PASSWORD` is required when production creates the initial owner credential. An existing owner with the built-in development password blocks startup until the password is changed on a trusted loopback deployment. If the reserved bootstrap address belongs to an incompatible account (including a legacy admin) and there is no owner, restore a verified owner or resolve the conflict in an isolated maintenance window before restarting. Keep the development and production env files separate.
 
 - Backups: [`docs/deployment/backup.md`](docs/deployment/backup.md)
 - Legal documents (operator-supplied URLs): [`docs/legal/README.md`](docs/legal/README.md)

@@ -6,13 +6,12 @@ import { Router, type Response } from "express";
 import { z } from "zod";
 import type { Payment, PaymentResult, Subscription } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
-import { logAudit, logAuditPerGym } from "../../core/audit.js";
+import { logAuditPerGym } from "../../core/audit.js";
 import { db, toObjectId } from "../../core/db.js";
 import {
   accountMutationFor,
   authed,
   requireRole,
-  type SessionUser,
 } from "../../core/middleware.js";
 import { canAccessGym } from "../gyms/gyms.js";
 import {
@@ -24,6 +23,7 @@ import {
   canSeeSale,
   toSubscriptionDtos,
 } from "../subscriptions/subscriptionDto.js";
+import { visibleSubscriptionFilter } from "../subscriptions/subscriptionVisibility.js";
 import { amountMinorSchema } from "./money.js";
 import {
   findPayment,
@@ -33,7 +33,11 @@ import {
   loadUserNames,
   voidPayment,
 } from "./payments.js";
-import { paymentCollection, type PaymentDocument } from "./paymentStore.js";
+import { paymentCollection } from "./paymentStore.js";
+import {
+  publishPaymentRecordedAudit,
+  publishPaymentVoidAudit,
+} from "./auditEvents.js";
 
 export const paymentsRouter: Router = Router();
 const mutateSubscription = accountMutationFor(async (req) => {
@@ -111,28 +115,6 @@ paymentsRouter.get(
   }),
 );
 
-/** A repaired row omits the email: its actor may have been erased since. */
-function paymentAuditActor(actorId: string, caller: SessionUser) {
-  return actorId === caller.id ? caller : { id: actorId, email: null };
-}
-
-async function hasLegacyPaymentAudit(
-  payment: PaymentDocument,
-  action: "payment-recorded" | "payment-voided",
-): Promise<boolean> {
-  if (payment.balanceMinorAfter !== undefined) return false;
-  return Boolean(
-    await db.collection("audit_logs").findOne(
-      {
-        gymId: payment.gymId,
-        action,
-        "details.paymentId": payment._id.toHexString(),
-      },
-      { projection: { _id: 1 } },
-    ),
-  );
-}
-
 function sendCancelling(res: Response): void {
   sendApiError(
     res,
@@ -178,26 +160,13 @@ paymentsRouter.post(
           recordedBy: req.user.id,
         },
         db,
-        async (payment, standing) => {
-          if (await hasLegacyPaymentAudit(payment, "payment-recorded")) return;
-          await logAudit(
-            paymentAuditActor(payment.recordedBy, req.user),
-            "payment-recorded",
-            payment.userId ?? undefined,
-            {
-              paymentId: payment._id.toHexString(),
-              subscriptionId: id.toHexString(),
-              amountMinor: payment.amountMinor,
-              currency: payment.currency,
-              method: payment.method,
-              packageName: payment.packageName,
-              custom: payment.packageId === null,
-              balanceMinor: payment.balanceMinorAfter ?? standing.balanceMinor,
-            },
-            payment.gymId,
-            payment._id,
-          );
-        },
+        (payment, standing) =>
+          publishPaymentRecordedAudit(
+            payment,
+            db,
+            payment.recordedBy === req.user.id ? req.user.email : null,
+            standing.balanceMinor,
+          ),
       );
       switch (result.status) {
         case "not-found":
@@ -298,27 +267,13 @@ paymentsRouter.post(
           req.user.id,
           parsed.data.reason,
           db,
-          async (voided, auditId) => {
-            if (
-              !voided.void ||
-              (await hasLegacyPaymentAudit(voided, "payment-voided"))
-            )
-              return;
-            await logAudit(
-              paymentAuditActor(voided.void.by, req.user),
-              "payment-voided",
-              voided.userId ?? undefined,
-              {
-                paymentId: id.toHexString(),
-                subscriptionId: voided.subscriptionId.toHexString(),
-                amountMinor: voided.amountMinor,
-                currency: voided.currency,
-                reason: voided.void.reason,
-              },
-              voided.gymId,
+          (voided, auditId) =>
+            publishPaymentVoidAudit(
+              voided,
               auditId,
-            );
-          },
+              db,
+              voided.void?.by === req.user.id ? req.user.email : null,
+            ),
         ),
       );
     } catch (error) {
@@ -403,7 +358,7 @@ paymentsRouter.patch(
       return;
     }
     const before = await subscriptionCollection().findOneAndUpdate(
-      { _id: id, sale: { $exists: true }, cancellation: { $exists: false } },
+      { _id: id, sale: { $exists: true }, ...visibleSubscriptionFilter },
       { $set: { "sale.nextPaymentDue": parsed.data.nextPaymentDue } },
       { returnDocument: "before" },
     );

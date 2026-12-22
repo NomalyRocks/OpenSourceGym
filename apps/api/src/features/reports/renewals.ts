@@ -2,8 +2,10 @@ import {
   AccountUnavailableError,
   withAccountMutation,
 } from "../../core/accountLifecycle.js";
-import { SubscriptionLockTimeoutError } from "../../core/redisLock.js";
-import { randomUUID } from "node:crypto";
+import {
+  SubscriptionLockTimeoutError,
+  withRedisLock,
+} from "../../core/redisLock.js";
 import type { RenewalDueMember } from "@opengym/shared";
 import { ObjectId } from "mongodb";
 import type { Collection, Db, Document, WithId } from "mongodb";
@@ -14,7 +16,13 @@ import {
   isMemberFrozen,
 } from "../freeze/frozenMembers.js";
 import { sendMail } from "../../core/mailer.js";
-import { acquireLock, releaseLock } from "../../core/redis.js";
+import {
+  hasPendingSubscriptionChanges,
+  subscriptionUserLockKey,
+  USER_LOCK_LEASE_MS,
+  USER_LOCK_WAIT_MS,
+} from "../subscriptions/subscriptions.js";
+import { visibleSubscriptionFilter } from "../subscriptions/subscriptionVisibility.js";
 import { localDayLabel } from "./reports.js";
 import {
   cursorFilter,
@@ -85,6 +93,7 @@ export function remainingDays(
  */
 function latestSubscriptionStages(): Document[] {
   return [
+    { $match: visibleSubscriptionFilter },
     { $sort: { userId: 1, endsAt: -1, _id: -1 } },
     {
       $group: {
@@ -383,6 +392,8 @@ export type ReminderOutcome =
   | { status: "already-sent" }
   /** Another send for the same subscription is currently in progress. */
   | { status: "busy" }
+  /** A pending freeze credit or cancellation can still move this end date. */
+  | { status: "timeline-pending" }
   | { status: "not-found" };
 
 export interface SendReminderInput {
@@ -397,15 +408,11 @@ export interface SendReminderInput {
   now: Date;
 }
 
-const SEND_LOCK_LEASE_MS = 30_000;
-
 /**
  * SINGLE entry point for sending a subscription reminder.
  *
- * A per-subscription Redis lock closes the gap between the cooldown check and
- * record creation. Without it, two staff clicks at once (or a sweep overlapping
- * a manual send) could both pass the check and send two emails; because manual
- * records are outside the partial unique index, the database cannot prevent it.
+ * The same lock used for timeline changes also serializes concurrent sends.
+ * An interrupted update must not produce an email with an obsolete date.
  */
 export async function sendRenewalReminder(
   input: SendReminderInput,
@@ -414,70 +421,65 @@ export async function sendRenewalReminder(
   try {
     return await withAccountMutation(
       input.userId,
-      async (): Promise<ReminderOutcome> => {
-        const key = `og:lock:reminder:${input.subscriptionId.toHexString()}`;
-        const token = randomUUID();
-        // Give up without waiting: a held lock means that send is already handling
-        // this subscription, so queuing provides no benefit.
-        if (!(await acquireLock(key, token, SEND_LOCK_LEASE_MS))) {
-          return { status: "busy" };
-        }
+      (_user, assertAccountOwned) =>
+        withRedisLock(
+          subscriptionUserLockKey(input.userId.toHexString()),
+          USER_LOCK_LEASE_MS,
+          USER_LOCK_WAIT_MS,
+          async (assertTimelineOwned): Promise<ReminderOutcome> => {
+            if (await hasPendingSubscriptionChanges(input.userId, database)) {
+              return { status: "timeline-pending" };
+            }
+            const target = await findRenewalTarget(
+              input.userId,
+              input.gymId,
+              database,
+            );
+            if (
+              !target ||
+              !target.subscriptionId.equals(input.subscriptionId) ||
+              target.endsAt < input.now
+            ) {
+              return { status: "not-found" };
+            }
+            const lastSentAt = await findLastReminderAt(
+              input.subscriptionId,
+              database,
+            );
+            if (
+              lastSentAt &&
+              input.now.getTime() - lastSentAt.getTime() < REMINDER_COOLDOWN_MS
+            ) {
+              return { status: "cooled-down", lastSentAt };
+            }
 
-        try {
-          const target = await findRenewalTarget(
-            input.userId,
-            input.gymId,
-            database,
-          );
-          if (
-            !target ||
-            !target.subscriptionId.equals(input.subscriptionId) ||
-            target.endsAt < input.now
-          ) {
-            return { status: "not-found" };
-          }
-          const lastSentAt = await findLastReminderAt(
-            input.subscriptionId,
-            database,
-          );
-          if (
-            lastSentAt &&
-            input.now.getTime() - lastSentAt.getTime() < REMINDER_COOLDOWN_MS
-          ) {
-            return { status: "cooled-down", lastSentAt };
-          }
+            const days = remainingDays(target.endsAt, input.now);
+            const mail = buildReminderMail({
+              gymName: input.gymName,
+              firstName: target.firstName,
+              endsAt: target.endsAt,
+              remainingDays: days,
+            });
 
-          const days = remainingDays(target.endsAt, input.now);
-          const mail = buildReminderMail({
-            gymName: input.gymName,
-            firstName: target.firstName,
-            endsAt: target.endsAt,
-            remainingDays: days,
-          });
-
-          const sentAt = await recordAndSendReminder(
-            {
-              userId: input.userId,
-              subscriptionId: input.subscriptionId,
-              thresholdDays: input.thresholdDays,
-              automatic: input.automatic,
-              sentBy: input.sentBy,
-              sentAt: input.now,
-            },
-            { to: target.email, ...mail },
-            database,
-          );
-          return sentAt
-            ? { status: "sent", sentAt }
-            : { status: "already-sent" };
-        } finally {
-          await releaseLock(key, token).catch((err: unknown) => {
-            // The lease releases the lock automatically; a cleanup error must not
-            // obscure the underlying result.
-            console.error("reminder lock could not be released:", err);
-          });
-        }
-      },
+            await assertAccountOwned();
+            await assertTimelineOwned();
+            const sentAt = await recordAndSendReminder(
+              {
+                userId: input.userId,
+                subscriptionId: input.subscriptionId,
+                thresholdDays: input.thresholdDays,
+                automatic: input.automatic,
+                sentBy: input.sentBy,
+                sentAt: input.now,
+              },
+              { to: target.email, ...mail },
+              database,
+            );
+            return sentAt
+              ? { status: "sent", sentAt }
+              : { status: "already-sent" };
+          },
+        ),
       database,
     );
   } catch (error) {

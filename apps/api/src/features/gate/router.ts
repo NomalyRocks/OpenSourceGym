@@ -225,15 +225,29 @@ gateScanRouter.post(
         ? { reason: live.ban.reason, bannedAt: live.ban.bannedAt.toISOString() }
         : null,
     });
-    let result: Awaited<ReturnType<typeof passage>>;
+    const respondToPassage = async (user: PassingUser) => {
+      const result = await passage(user);
+      if (result.ok) res.json(result.body);
+      else
+        sendApiError(
+          res,
+          result.failure.status ?? 403,
+          result.failure.code,
+          result.failure.message,
+        );
+    };
     try {
-      result =
-        direction === "out"
-          ? await passage(req.user)
-          : await withAccountMutation(req.user.id, (live) =>
-              passage(livePassingUser(live)),
-            );
+      if (direction === "out") {
+        await respondToPassage(req.user);
+      } else {
+        // Complete the response while still registered: once the command is
+        // sent, waiting for registration cleanup must not turn it into a retry.
+        await withAccountMutation(req.user.id, (live) =>
+          respondToPassage(livePassingUser(live)),
+        );
+      }
     } catch (error) {
+      if (res.headersSent) throw error;
       if (error instanceof AccountUnavailableError) {
         sendApiError(res, 401, "AUTH_REQUIRED", "Account is no longer active.");
         return;
@@ -248,13 +262,5 @@ gateScanRouter.post(
       }
       throw error;
     }
-    if (result.ok) res.json(result.body);
-    else
-      sendApiError(
-        res,
-        result.failure.status ?? 403,
-        result.failure.code,
-        result.failure.message,
-      );
   }),
 );

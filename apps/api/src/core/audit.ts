@@ -14,6 +14,7 @@ export async function logAudit(
   gymId?: string | null,
   recordId?: ObjectId,
   database: Db = db,
+  occurredAt = new Date(),
 ): Promise<void> {
   const audit = database.collection("audit_logs");
   const record = {
@@ -23,7 +24,7 @@ export async function logAudit(
     targetId: targetId ?? null,
     details: details ?? null,
     gymId: gymId ?? null,
-    at: new Date(),
+    at: occurredAt,
   };
   if (recordId) {
     await audit.updateOne(

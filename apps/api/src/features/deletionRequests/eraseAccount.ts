@@ -9,7 +9,12 @@ import {
   revokeUserSessions,
 } from "../../auth/sessions.js";
 import { logAudit } from "../../core/audit.js";
-import { db, userCollection, weightHistoryCollection } from "../../core/db.js";
+import {
+  db,
+  toObjectId,
+  userCollection,
+  weightHistoryCollection,
+} from "../../core/db.js";
 import type { SessionUser } from "../../core/middleware.js";
 import { redis } from "../../core/redis.js";
 import { reconcilePhoneConflictsAfterUserChange } from "../../repairs/phoneBackfill.js";
@@ -17,7 +22,12 @@ import { scrubQueuedEntryEvents } from "../gate/eventQueue.js";
 import { withGateUserLifecycleLock } from "../gate/locks.js";
 import { FP_CHURN_KEY, QR_BLOCK_KEY, QR_LOC_KEY } from "../gate/sharing.js";
 import { markOutsideEverywhere } from "../gyms/occupancy.js";
-import { anonymisePaymentsForUser } from "../payments/payments.js";
+import { reconcileMemberBillingAudit } from "../payments/auditRecovery.js";
+import {
+  anonymisePaymentsForUser,
+  redactDetachedCustomSaleLabels,
+  REDACTED_CUSTOM_SALE_LABEL,
+} from "../payments/payments.js";
 import { deleteUserProfilePhotoForAccountDeletion } from "../profilePhoto/profilePhoto.js";
 import {
   finishPendingSubscriptionChanges,
@@ -171,6 +181,7 @@ export async function eraseAccount(
           // Finishing a cancellation deletes its period, the only record that
           // may still mark an old payment's label as custom.
           await assertOwned();
+          await reconcileMemberBillingAudit(targetId, db, assertOwned);
           await eraseCustomSaleLabels(targetId, userId);
           // The periods erased below carry the plan of an interrupted
           // cancellation, including the audit rows it still owes.
@@ -244,44 +255,75 @@ async function eraseCustomSaleLabels(
   userId: string,
 ): Promise<void> {
   // Retain anonymous financial records so cash reports continue to add up.
-  const customSales = await db.collection("subscriptions").distinct("_id", {
-    userId: targetId,
-    "sale.packageId": { $type: "null" },
-  });
+  const subscriptions = db.collection("subscriptions");
+  const [customSales, catalogSales] = await Promise.all([
+    subscriptions.distinct("_id", {
+      userId: targetId,
+      "sale.packageId": { $type: "null" },
+    }),
+    subscriptions.distinct("_id", {
+      userId: targetId,
+      "sale.packageId": { $type: "objectId" },
+    }),
+  ]);
   const audit = db.collection("audit_logs");
   const customSaleIds = new Set(customSales.map((id) => id.toString()));
-  const customAudits = await audit
-    .find({
-      targetId: userId,
+  const catalogSaleIds = new Set(catalogSales.map((id) => id.toString()));
+  // Older audit writers stored the caller's hex spelling rather than Mongo's.
+  const target = new RegExp(`^${userId}$`, "i");
+  const retainedSales = audit.find(
+    { targetId: target, action: "subscription-created" },
+    { projection: { details: 1 } },
+  );
+  for await (const row of retainedSales) {
+    const id =
+      typeof row.details?.subscriptionId === "string"
+        ? toObjectId(row.details.subscriptionId)?.toHexString()
+        : undefined;
+    if (
+      id &&
+      typeof row.details.packageId === "string" &&
+      toObjectId(row.details.packageId)
+    ) {
+      catalogSaleIds.add(id);
+    } else if (
+      id &&
+      (row.details.custom === true || row.details.packageId === null)
+    ) {
+      customSaleIds.add(id);
+    }
+  }
+  // Keep proven catalog labels and receipt totals, including legacy catalog
+  // snapshots that predate packageId on payment documents.
+  for (const id of catalogSaleIds) customSaleIds.delete(id);
+  await redactDetachedCustomSaleLabels([...customSaleIds], db);
+  await anonymisePaymentsForUser(
+    userId,
+    db,
+    [...customSaleIds],
+    [...catalogSaleIds],
+  );
+  await audit.updateMany(
+    {
+      targetId: target,
       action: "subscription-created",
       $or: [
         { "details.custom": true },
         { "details.packageId": { $type: "null" } },
       ],
-    })
-    .toArray();
-  for (const row of customAudits) {
-    if (typeof row.details?.subscriptionId === "string") {
-      customSaleIds.add(row.details.subscriptionId);
-    }
-  }
-  await anonymisePaymentsForUser(userId, db, [...customSaleIds]);
-  if (customAudits.length) {
-    await audit.updateMany(
-      { _id: { $in: customAudits.map((row) => row._id) } },
-      { $set: { "details.package": "Custom subscription" } },
-    );
-  }
+    },
+    { $set: { "details.package": REDACTED_CUSTOM_SALE_LABEL } },
+  );
   await audit.updateMany(
     {
-      targetId: userId,
+      targetId: target,
       action: "payment-recorded",
-      $or: [
-        { "details.subscriptionId": { $in: [...customSaleIds] } },
-        { "details.custom": true },
+      $and: [
+        { "details.subscriptionId": { $nin: [...catalogSaleIds] } },
+        { "details.packageId": { $not: /^[a-f0-9]{24}$/i } },
       ],
     },
-    { $set: { "details.packageName": "Custom subscription" } },
+    { $set: { "details.packageName": REDACTED_CUSTOM_SALE_LABEL } },
   );
 }
 

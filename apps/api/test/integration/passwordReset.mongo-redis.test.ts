@@ -7,6 +7,14 @@ import test from "node:test";
 import express from "express";
 import { ObjectId } from "mongodb";
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((ready) => {
+    resolve = ready;
+  });
+  return { promise, resolve };
+}
+
 const mongoUri = process.env.TEST_MONGODB_URI;
 const redisUri = process.env.TEST_REDIS_URL;
 
@@ -40,8 +48,12 @@ test(
       { boundedAuthHandler },
       { membersRouter },
       { profileRouter },
-      { INITIAL_ADMIN_EMAIL, seedInitialAdmin },
-      { INITIAL_ADMIN_PHONE },
+      {
+        INITIAL_ADMIN_EMAIL,
+        seedInitialAdmin,
+        warnIfUsingDefaultAdminPassword,
+      },
+      { DEV_INITIAL_ADMIN_PASSWORD, INITIAL_ADMIN_PHONE },
     ] = await Promise.all([
       import("../../src/auth/auth.js"),
       import("../../src/core/db.js"),
@@ -197,12 +209,49 @@ test(
         email,
       });
       assert.equal(resetRequest.status, 200);
-      const reset = await post("/email-otp/reset-password", {
-        email,
-        otp: devOtp,
-        password: "new-password-5678",
-      });
-      assert.equal(reset.status, 200);
+      await t.test(
+        "pre-reset password proof cannot issue a post-reset session",
+        async (t) => {
+          const { password } = await auth.$context;
+          const verifyPassword = password.verify;
+          const checked = deferred();
+          const continueSignIn = deferred();
+          t.mock.method(
+            password,
+            "verify",
+            async (input: Parameters<typeof verifyPassword>[0]) => {
+              const valid = await verifyPassword(input);
+              if (valid && input.password === "old-password-1234") {
+                checked.resolve();
+                await continueSignIn.promise;
+              }
+              return valid;
+            },
+          );
+          const inFlight = post("/sign-in/email", {
+            email,
+            password: "old-password-1234",
+          });
+          try {
+            await Promise.race([
+              checked.promise,
+              inFlight.then(() =>
+                assert.fail("Expected a paused password check"),
+              ),
+            ]);
+            const reset = await post("/email-otp/reset-password", {
+              email,
+              otp: devOtp,
+              password: "new-password-5678",
+            });
+            assert.equal(reset.status, 200);
+          } finally {
+            continueSignIn.resolve();
+            await inFlight;
+          }
+          assert.equal((await inFlight).status, 401);
+        },
+      );
 
       for (const token of tokens) {
         assert.equal(await redis.get(token), null, "Redis blob survived");
@@ -277,16 +326,16 @@ test(
             { _id: id },
             { $set: { role: "admin", emailVerified: true } },
           );
-          await seedInitialAdmin();
+          const adminBefore = await userCollection().findOne({ _id: id });
+          await assert.rejects(seedInitialAdmin, /incompatible account/);
+          assert.deepEqual(
+            await userCollection().findOne({ _id: id }),
+            adminBefore,
+          );
           assert.equal(
-            (await userCollection().findOne({ _id: id }))?.role,
-            "owner",
+            await userCollection().countDocuments({ role: "owner" }),
+            0,
           );
-          const legacyCookie = await signIn(
-            existingPassword,
-            INITIAL_ADMIN_EMAIL,
-          );
-          assert.equal((await profile(legacyCookie)).status, 200);
 
           await userCollection().updateOne(
             { _id: id },
@@ -321,6 +370,35 @@ test(
           assert.equal(owner.emailVerified, true);
           ownerId = owner._id;
           ownerCookie = await signIn(bootstrapPassword, INITIAL_ADMIN_EMAIL);
+        },
+      );
+
+      await t.test(
+        "a persisted development owner password blocks production and LAN startup",
+        async () => {
+          const { internalAdapter, password } = await auth.$context;
+          const { env } = await import("../../src/core/env.js");
+          const ownerUserId = ownerId.toHexString();
+          const restored = await password.hash(bootstrapPassword);
+          const localDefault = await password.hash(DEV_INITIAL_ADMIN_PASSWORD);
+          const production = { nodeEnv: "production" } as const;
+          const lan = { nodeEnv: "development", allowDevLan: true } as const;
+          assert.equal(env.nodeEnv, "development");
+          await internalAdapter.updatePassword(ownerUserId, localDefault);
+          try {
+            await assert.rejects(
+              warnIfUsingDefaultAdminPassword(production),
+              /built-in development password/,
+            );
+            await assert.rejects(
+              warnIfUsingDefaultAdminPassword(lan),
+              /built-in development password/,
+            );
+          } finally {
+            await internalAdapter.updatePassword(ownerUserId, restored);
+          }
+          await warnIfUsingDefaultAdminPassword(production);
+          await warnIfUsingDefaultAdminPassword(lan);
         },
       );
 

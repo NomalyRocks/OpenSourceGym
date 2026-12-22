@@ -6,6 +6,7 @@ import {
   subscriptionCollection,
   type SubscriptionDocument,
 } from "./subscriptions.js";
+import { visibleSubscriptionFilter } from "./subscriptionVisibility.js";
 
 /** Keep recent history and every older period the caller can still collect on. */
 export async function listSubscriptionsWithDebt(
@@ -18,6 +19,7 @@ export async function listSubscriptionsWithDebt(
       userId,
       _id: { $nin: recent.map((doc) => doc._id) },
       "sale.priceMinor": { $gt: 0 },
+      ...visibleSubscriptionFilter,
     })
     .toArray();
   const visible = older.filter((doc) => canSeeSale(viewer, doc.gymIds ?? []));

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
-const isProduction = process.env.NODE_ENV === "production";
+const LOOPBACK_HOST = "127.0.0.1";
+const LOCAL_AUTH_SECRET = "dev-only-secret-do-not-use-in-prod";
 
 /** Cleans a comma-separated origin list and converts it to an array. */
 const originList = z
@@ -31,15 +32,10 @@ const timeZone = z.string().refine(
   { message: "must be a valid IANA time zone (for example Europe/Istanbul)" },
 );
 
-// Weak defaults are not accepted in production: when BETTER_AUTH_SECRET is
-// absent, the process must fail at startup instead of silently using the dev key.
-const betterAuthSecret = isProduction
-  ? z.string().min(32)
-  : z.string().min(1).default("dev-only-secret-do-not-use-in-prod");
-
 const envSchema = z.object({
   PORT: port.default(3000),
   HOST: z.string().trim().min(1).optional(),
+  DEV_ALLOW_LAN: z.enum(["true", "false"]).default("false"),
   // A closed set, not a free string: every production-only guard in the
   // codebase keys off an exact "production" match, so a typo such as
   // NODE_ENV=prod would silently boot a production install with development
@@ -50,7 +46,7 @@ const envSchema = z.object({
     .default("development"),
   MONGODB_URI: z.string().min(1).default("mongodb://localhost:27017/opengym"),
   REDIS_URL: z.string().min(1).default("redis://localhost:6379"),
-  BETTER_AUTH_SECRET: betterAuthSecret,
+  BETTER_AUTH_SECRET: z.string().min(1).optional(),
   // Only consumed on the very first boot, while no administrator exists.
   // Production requires it then (resolveInitialAdminPassword); afterwards the
   // variable is dead weight and should be removed from the environment.
@@ -87,7 +83,44 @@ const presentEnv = Object.fromEntries(
   Object.entries(process.env).filter(([, value]) => value !== ""),
 );
 
-const parsed = envSchema.safeParse(presentEnv);
+const parsed = envSchema
+  .superRefine((value, context) => {
+    const production = value.NODE_ENV === "production";
+    const allowDevLan = value.DEV_ALLOW_LAN === "true";
+    if (allowDevLan && value.NODE_ENV !== "development") {
+      context.addIssue({
+        code: "custom",
+        path: ["DEV_ALLOW_LAN"],
+        message: "can only be enabled in development",
+      });
+    }
+    if (
+      !production &&
+      !allowDevLan &&
+      value.HOST &&
+      ![LOOPBACK_HOST, "::1", "localhost"].includes(value.HOST)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["HOST"],
+        message: "non-loopback development binds require DEV_ALLOW_LAN=true",
+      });
+    }
+    // The built-in development signing key must never be used on the network.
+    const secret = value.BETTER_AUTH_SECRET;
+    if (
+      (production || allowDevLan) &&
+      (!secret || secret.length < 32 || secret === LOCAL_AUTH_SECRET)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["BETTER_AUTH_SECRET"],
+        message:
+          "set a non-default secret of at least 32 characters for production or development LAN mode",
+      });
+    }
+  })
+  .safeParse(presentEnv);
 
 if (!parsed.success) {
   // Configuration errors must not be deferred until runtime: print every
@@ -100,14 +133,21 @@ if (!parsed.success) {
 }
 
 const raw = parsed.data;
+const allowDevLan = raw.DEV_ALLOW_LAN === "true";
+// Do not resolve an arbitrary hostname when binding in loopback-only mode.
+const developmentHost = raw.HOST === "localhost" ? LOOPBACK_HOST : raw.HOST;
 
 export const env = {
   port: raw.PORT,
-  host: raw.HOST,
+  host:
+    raw.NODE_ENV === "production"
+      ? raw.HOST
+      : (developmentHost ?? (allowDevLan ? "0.0.0.0" : LOOPBACK_HOST)),
+  allowDevLan,
   nodeEnv: raw.NODE_ENV,
   mongodbUri: raw.MONGODB_URI,
   redisUrl: raw.REDIS_URL,
-  betterAuthSecret: raw.BETTER_AUTH_SECRET,
+  betterAuthSecret: raw.BETTER_AUTH_SECRET ?? LOCAL_AUTH_SECRET,
   initialAdminPassword: raw.INITIAL_ADMIN_PASSWORD,
   betterAuthUrl: raw.BETTER_AUTH_URL,
   trustProxy: raw.TRUST_PROXY,

@@ -57,6 +57,8 @@ export interface UserDocument {
   erasureRequestId?: ObjectId;
   profilePhotoKey?: string;
   profilePhotoUpdatedAt?: Date;
+  /** Retired public objects awaiting acknowledged deletion from storage. */
+  profilePhotoCleanupKeys?: string[];
   createdAt?: Date;
   /** Member-provided age, height, and weight for mobile calorie calculator defaults */
   age?: number;

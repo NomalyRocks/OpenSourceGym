@@ -15,6 +15,7 @@ import {
 } from "../../core/db.js";
 import {
   hasLivePayments,
+  preservePaymentSaleProvenance,
   sumPaidBySubscription,
 } from "../payments/paymentStore.js";
 import {
@@ -47,6 +48,10 @@ import {
   type SubscriptionSummary,
   type SubscriptionTimelineRecord,
 } from "./subscriptionTimeline.js";
+import {
+  pendingCancellationFilter,
+  visibleSubscriptionFilter,
+} from "./subscriptionVisibility.js";
 
 export const USER_LOCK_LEASE_MS = 30_000;
 export const USER_LOCK_WAIT_MS = 5_000;
@@ -77,7 +82,12 @@ interface CancellationPlan {
   shifts: { subscriptionId: ObjectId; startsAt: Date; endsAt: Date }[];
 }
 
-export const pendingCancellationFilter = { cancellation: { $exists: true } };
+interface SaleAuditPlan {
+  rows: { id: ObjectId; gymId: string | null }[];
+  /** Original sale dates; later freezes and cancellations can move the period. */
+  startsAt: Date;
+  endsAt: Date;
+}
 
 interface SubscriptionFields {
   userId: ObjectId;
@@ -95,6 +105,8 @@ interface SubscriptionFields {
   cancellationShifts?: ObjectId[];
   /** Absent on periods created before pricing existed: no balance, no payments */
   sale?: SaleSnapshot;
+  /** Written atomically with the sale and removed once every audit row exists. */
+  saleAuditPending?: SaleAuditPlan;
   /** Client UUID of the sale request (unique where present) */
   requestId?: string;
 }
@@ -212,7 +224,18 @@ export async function createSequentialSubscription(
           note: input.note,
           createdBy: input.createdBy,
           createdAt: now,
-          ...(input.sale ? { sale: input.sale } : {}),
+          ...(input.sale
+            ? {
+                sale: input.sale,
+                saleAuditPending: {
+                  rows: [
+                    ...new Set(input.gymIds.map((gym) => gym.toHexString())),
+                  ].map((gymId) => ({ id: new ObjectId(), gymId })),
+                  startsAt,
+                  endsAt,
+                },
+              }
+            : {}),
           ...(input.requestId ? { requestId: input.requestId } : {}),
         });
       } catch (error) {
@@ -225,6 +248,67 @@ export async function createSequentialSubscription(
       return { id: inserted.insertedId, startsAt, endsAt, replayed: false };
     },
   );
+}
+
+/** Publishes the original sale to each gym, even after the timeline moves. */
+export async function publishSubscriptionSaleAudit(
+  subscription: SubscriptionDocument,
+  database: Db = db,
+  actorEmail: string | null = null,
+  assertOwned?: () => Promise<void>,
+): Promise<void> {
+  const { sale, saleAuditPending: plan } = subscription;
+  if (!sale || !plan) return;
+  const targetId = subscription.userId.toHexString();
+  const details = {
+    package: sale.packageName,
+    packageId: sale.packageId?.toHexString() ?? null,
+    duration: sale.duration,
+    listPriceMinor: sale.listPriceMinor,
+    priceMinor: sale.priceMinor,
+    currency: sale.currency,
+    custom: sale.packageId === null,
+    startsAt: plan.startsAt.toISOString(),
+    endsAt: plan.endsAt.toISOString(),
+    subscriptionId: subscription._id.toHexString(),
+    gymIds: plan.rows.flatMap(({ gymId }) => (gymId ? [gymId] : [])),
+  };
+  for (const row of plan.rows) {
+    await assertOwned?.();
+    await logAudit(
+      { id: subscription.createdBy, email: actorEmail },
+      "subscription-created",
+      targetId,
+      details,
+      row.gymId,
+      row.id,
+      database,
+      subscription.createdAt,
+    );
+  }
+  await assertOwned?.();
+  await subscriptionCollection(database).updateOne(
+    { _id: subscription._id, userId: subscription.userId },
+    { $unset: { saleAuditPending: "" } },
+  );
+}
+
+/** Date-dependent actions must wait for any interrupted timeline plan. */
+export async function hasPendingSubscriptionChanges(
+  userId: ObjectId,
+  database: Db = db,
+): Promise<boolean> {
+  const [credit, cancellation] = await Promise.all([
+    freezeCollection(database).findOne(
+      { userId, endedAt: { $ne: null }, creditApplied: false },
+      { projection: { _id: 1 } },
+    ),
+    subscriptionCollection(database).findOne(
+      { userId, ...pendingCancellationFilter },
+      { projection: { _id: 1 } },
+    ),
+  ]);
+  return Boolean(credit || cancellation);
 }
 
 export type CancelSubscriptionResult =
@@ -314,6 +398,18 @@ async function applyCancellation(
     );
   }
 
+  // Legacy payments may still depend on this period to tell whether their
+  // free-text label is a catalog name. Keep that fact before deleting it.
+  if (target.sale) {
+    await preservePaymentSaleProvenance(
+      target._id,
+      target.userId.toHexString(),
+      target.sale.packageId,
+      assertOwned,
+      database,
+    );
+  }
+  await publishSubscriptionSaleAudit(target, database, null, assertOwned);
   await assertOwned();
   await collection.deleteOne({
     _id: target._id,
@@ -401,7 +497,7 @@ export async function cancelScheduledSubscription(
             _id: id,
             userId: target.userId,
             startsAt: { $eq: target.startsAt, $gt: new Date() },
-            cancellation: { $exists: false },
+            ...visibleSubscriptionFilter,
           },
           { $set: { cancellation: plan } },
         );
@@ -510,7 +606,7 @@ export async function setSubscriptionGymIds(
         {
           _id: id,
           userId: period.userId,
-          cancellation: { $exists: false },
+          ...visibleSubscriptionFilter,
           $expr: { $eq: [{ $ifNull: ["$gymIds", []] }, period.gymIds ?? []] },
         },
         { $set: { gymIds: [...kept, ...(check?.ids ?? [])] } },
@@ -532,7 +628,7 @@ export async function listUserSubscriptions(
   limit = 50,
 ): Promise<SubscriptionDocument[]> {
   return subscriptionCollection()
-    .find({ userId })
+    .find({ userId, ...visibleSubscriptionFilter })
     .sort({ endsAt: -1, createdAt: -1, _id: -1 })
     .limit(limit)
     .toArray();
@@ -557,7 +653,7 @@ export async function checkEntrySubscription(
         userId: new ObjectId(userId),
         startsAt: { $lte: now },
         endsAt: { $gte: now },
-        cancellation: { $exists: false },
+        ...visibleSubscriptionFilter,
       },
       { projection: { startsAt: 1, endsAt: 1, gymIds: 1 } },
     )
@@ -586,7 +682,7 @@ export async function listActiveSubscriptionGymIds(
         userId: new ObjectId(userId),
         startsAt: { $lte: now },
         endsAt: { $gte: now },
-        cancellation: { $exists: false },
+        ...visibleSubscriptionFilter,
       },
       { projection: { gymIds: 1 } },
     )
@@ -629,7 +725,7 @@ async function loadMemberTimeline(
       .find({
         userId: owner,
         endsAt: { $gt: openFreeze.startedAt },
-        cancellation: { $exists: false },
+        ...visibleSubscriptionFilter,
       })
       .sort({ startsAt: 1, endsAt: 1, createdAt: 1, _id: 1 })
       .toArray();
@@ -666,7 +762,7 @@ async function loadMemberTimeline(
     .find({
       userId: owner,
       endsAt: { $gte: now },
-      cancellation: { $exists: false },
+      ...visibleSubscriptionFilter,
     })
     .sort({ startsAt: 1, endsAt: 1, createdAt: 1, _id: 1 })
     .toArray();
@@ -791,7 +887,7 @@ async function loadMyBilling(
     .find({
       userId: owner,
       sale: { $exists: true },
-      cancellation: { $exists: false },
+      ...visibleSubscriptionFilter,
     })
     .sort({ startsAt: 1, _id: 1 })
     .toArray();

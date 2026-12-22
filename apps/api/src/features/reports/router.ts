@@ -27,6 +27,7 @@ import { InvalidCursorError, pageQuerySchema } from "../../lib/pagination.js";
 import { env } from "../../core/env.js";
 import { buildCashReport } from "../payments/cashReport.js";
 import { listDebtors } from "../payments/debtors.js";
+import { visibleSubscriptionFilter } from "../subscriptions/subscriptionVisibility.js";
 import {
   buildChainSummary,
   buildEntryTrend,
@@ -235,6 +236,15 @@ gymReportsRouter.post(
         404,
         "NO_UPCOMING_RENEWAL",
         "This member has no upcoming subscription to remind about.",
+      );
+      return;
+    }
+    if (outcome.status === "timeline-pending") {
+      sendApiError(
+        res,
+        503,
+        "SUBSCRIPTION_BUSY",
+        "The subscription dates are being updated. Please try again.",
       );
       return;
     }
@@ -500,6 +510,7 @@ const EXPORTS: Record<ExportDataset, ExportSpec> = {
             {
               $match: {
                 gymIds: new ObjectId(gymId),
+                ...visibleSubscriptionFilter,
                 $expr: { $eq: ["$userId", "$$userId"] },
               },
             },
@@ -538,6 +549,7 @@ const EXPORTS: Record<ExportDataset, ExportSpec> = {
       {
         $match: {
           gymIds: new ObjectId(gymId),
+          ...visibleSubscriptionFilter,
           createdAt: { $gte: from, $lte: to },
         },
       },

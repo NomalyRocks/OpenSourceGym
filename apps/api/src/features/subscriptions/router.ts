@@ -19,6 +19,7 @@ import {
   cancelScheduledSubscription,
   createSequentialSubscription,
   findSubscription,
+  publishSubscriptionSaleAudit,
   RequestIdConflictError,
   setSubscriptionGymIds,
   subscriptionCollection,
@@ -95,6 +96,11 @@ subscriptionsRouter.post(
       if (earlier && canSeeSale(req.user, earlier.gymIds ?? [])) {
         if (!earlier.userId.equals(targetId))
           throw new RequestIdConflictError();
+        await publishSubscriptionSaleAudit(
+          earlier,
+          db,
+          earlier.createdBy === req.user.id ? req.user.email : null,
+        );
         res.json({
           ok: true,
           id: earlier._id.toHexString(),
@@ -210,34 +216,18 @@ subscriptionsRouter.post(
         sale,
         requestId: body.requestId,
       });
-      if (created.replayed) {
-        const period = await findSubscription(created.id);
-        if (!period || !canSeeSale(req.user, period.gymIds ?? [])) {
-          throw new RequestIdConflictError();
-        }
+      const period = await findSubscription(created.id);
+      if (
+        !period ||
+        (created.replayed && !canSeeSale(req.user, period.gymIds ?? []))
+      ) {
+        throw new RequestIdConflictError();
       }
-      if (!created.replayed) {
-        const gymHexIds = gymCheck.ids.map((id) => id.toHexString());
-        await logAuditPerGym(
-          req.user,
-          "subscription-created",
-          targetId.toHexString(),
-          {
-            package: sale.packageName,
-            packageId: sale.packageId?.toHexString() ?? null,
-            duration,
-            listPriceMinor,
-            priceMinor: sale.priceMinor,
-            currency: sale.currency,
-            custom: "custom" in body,
-            startsAt: created.startsAt.toISOString(),
-            endsAt: created.endsAt.toISOString(),
-            subscriptionId: created.id.toHexString(),
-            gymIds: gymHexIds,
-          },
-          gymHexIds,
-        );
-      }
+      await publishSubscriptionSaleAudit(
+        period,
+        db,
+        period.createdBy === req.user.id ? req.user.email : null,
+      );
       res.json({
         ok: true,
         id: created.id.toHexString(),

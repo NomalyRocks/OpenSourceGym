@@ -2,6 +2,7 @@ import { ObjectId, type Db, type Document } from "mongodb";
 import type { CurrencyCode, DebtorRow } from "@opengym/shared";
 import { db } from "../../core/db.js";
 import { InvalidCursorError } from "../../lib/pagination.js";
+import { visibleSubscriptionFilter } from "../subscriptions/subscriptionVisibility.js";
 
 /** Sort position of a period with no promise date: after every dated one. */
 const NO_DUE_MS = 8_640_000_000_000_000;
@@ -121,6 +122,7 @@ export async function listDebtors(
         $match: {
           gymIds: new ObjectId(params.gymId),
           "sale.priceMinor": { $gt: 0 },
+          ...visibleSubscriptionFilter,
         },
       },
       {

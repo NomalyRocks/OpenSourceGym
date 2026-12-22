@@ -7,20 +7,26 @@ export const INITIAL_ADMIN_EMAIL = "admin@opengym.local";
  */
 export const DEV_INITIAL_ADMIN_PASSWORD = "admin1234";
 
-/**
- * Applies to the operator-supplied production password only; the development
- * default is deliberately shorter and is never used in production.
- */
+/** Minimum for a new bootstrap credential on a network-accessible deployment. */
 export const INITIAL_ADMIN_PASSWORD_MIN_LENGTH = 12;
 
-/**
- * Resolves the password the very first administrator is created with.
- *
- * Production requires an operator-supplied password before creating a credential.
- */
+export interface BootstrapProfile {
+  nodeEnv: string;
+  allowDevLan?: boolean;
+}
+
+export function requiresPrivateBootstrapCredential({
+  nodeEnv,
+  allowDevLan,
+}: BootstrapProfile): boolean {
+  return nodeEnv === "production" || allowDevLan === true;
+}
+
+/** Resolves the password used to create the first operator credential. */
 export function resolveInitialAdminPassword(): string {
   return resolveInitialAdminPasswordFrom({
     nodeEnv: env.nodeEnv,
+    allowDevLan: env.allowDevLan,
     supplied: env.initialAdminPassword,
   });
 }
@@ -28,20 +34,21 @@ export function resolveInitialAdminPassword(): string {
 /** Pure form of {@link resolveInitialAdminPassword}, so tests can vary the environment. */
 export function resolveInitialAdminPasswordFrom({
   nodeEnv,
+  allowDevLan,
   supplied,
-}: {
-  nodeEnv: string;
-  supplied: string | undefined;
-}): string {
-  if (nodeEnv !== "production") {
+}: BootstrapProfile & { supplied: string | undefined }): string {
+  if (!requiresPrivateBootstrapCredential({ nodeEnv, allowDevLan })) {
     return supplied ?? DEV_INITIAL_ADMIN_PASSWORD;
   }
 
   if (!supplied) {
+    const where =
+      nodeEnv === "production"
+        ? "in production"
+        : "when development LAN access is enabled";
     throw new Error(
-      "INITIAL_ADMIN_PASSWORD must be set in production to create the initial owner credential. " +
-        "Generate one with `openssl rand -base64 24`, set it in the " +
-        "environment, and start the API again.",
+      `INITIAL_ADMIN_PASSWORD must be set ${where} to create the initial owner credential. ` +
+        "Set a new operator-chosen password and start the API again.",
     );
   }
 

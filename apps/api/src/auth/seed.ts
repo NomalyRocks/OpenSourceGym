@@ -7,8 +7,10 @@ import {
   DEV_INITIAL_ADMIN_PASSWORD,
   INITIAL_ADMIN_EMAIL,
   INITIAL_ADMIN_PHONE,
+  requiresPrivateBootstrapCredential,
   resolveInitialAdminPassword,
   runAsInitialAdminSeed,
+  type BootstrapProfile,
 } from "./initialAdmin.js";
 
 export { INITIAL_ADMIN_EMAIL } from "./initialAdmin.js";
@@ -20,7 +22,7 @@ const unfinishedSeed = {
   $or: [{ emailVerified: false }, { emailVerified: { $exists: false } }],
 };
 
-/** Creates the first owner or finishes upgrading an existing bootstrap account. */
+/** Creates the first owner or finishes an interrupted, unverified bootstrap. */
 export async function seedInitialAdmin(): Promise<void> {
   const users = userCollection();
   await withRedisLock(
@@ -32,18 +34,8 @@ export async function seedInitialAdmin(): Promise<void> {
         return;
 
       const existing = await users.findOne({ email: INITIAL_ADMIN_EMAIL });
-      if (existing?.role === "admin") {
-        await assertOwned();
-        const result = await users.updateOne(
-          { _id: existing._id, email: INITIAL_ADMIN_EMAIL, role: "admin" },
-          { $set: { role: "owner" }, $unset: { gymIds: "" } },
-        );
-        if (result.matchedCount !== 1) throwSeedChanged();
-        console.log(
-          `[seed] Upgraded ${INITIAL_ADMIN_EMAIL} to owner. The existing password is kept.`,
-        );
-        return;
-      }
+      // The reserved email alone does not prove that an existing account
+      // belongs to the operator. Never silently promote an existing admin.
       if (
         existing &&
         (existing.role !== "member" ||
@@ -80,6 +72,16 @@ export async function seedInitialAdmin(): Promise<void> {
               password: hash,
             });
           }
+        } else if (
+          requiresPrivateBootstrapCredential(env) &&
+          (await password.verify({
+            hash: credential.password,
+            password: DEV_INITIAL_ADMIN_PASSWORD,
+          }))
+        ) {
+          throw new Error(
+            "An unfinished owner bootstrap uses the built-in development password. Complete the setup and rotate the credential on a trusted loopback deployment first.",
+          );
         }
       } else {
         const password = resolveInitialAdminPassword();
@@ -126,26 +128,34 @@ function throwSeedChanged(): never {
   );
 }
 
-export async function warnIfUsingDefaultAdminPassword(): Promise<void> {
-  if (env.nodeEnv === "production") return;
-  const user = await userCollection().findOne(
-    { email: INITIAL_ADMIN_EMAIL, role: "owner" },
-    { projection: { _id: 1 } },
-  );
-  if (!user) return;
+/** Runs before listening; check persisted credentials, not just startup env. */
+export async function warnIfUsingDefaultAdminPassword(
+  profile: BootstrapProfile = env,
+): Promise<void> {
   const { internalAdapter, password } = await auth.$context;
-  const credential = await internalAdapter.findCredentialAccount(
-    user._id.toHexString(),
-  );
-  if (
-    credential?.password &&
-    (await password.verify({
-      hash: credential.password,
-      password: DEV_INITIAL_ADMIN_PASSWORD,
-    }))
-  ) {
+  for await (const owner of userCollection().find(
+    { role: "owner" },
+    { projection: { _id: 1 } },
+  )) {
+    const credential = await internalAdapter.findCredentialAccount(
+      owner._id.toHexString(),
+    );
+    if (
+      !credential?.password ||
+      !(await password.verify({
+        hash: credential.password,
+        password: DEV_INITIAL_ADMIN_PASSWORD,
+      }))
+    ) {
+      continue;
+    }
+    if (requiresPrivateBootstrapCredential(profile)) {
+      throw new Error(
+        "An owner is using the built-in development password. Rotate it on a trusted loopback deployment before enabling production or development LAN access.",
+      );
+    }
     console.warn(
-      "[seed] The initial owner is using the built-in development password. Change it before allowing access from other machines.",
+      "[seed] An owner is using the built-in development password. Change it before allowing access from other machines.",
     );
   }
 }

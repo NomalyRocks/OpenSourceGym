@@ -14,6 +14,7 @@ import {
   countFrozenMembers,
   excludeFrozenMembersStages,
 } from "../freeze/frozenMembers.js";
+import { visibleSubscriptionFilter } from "../subscriptions/subscriptionVisibility.js";
 
 /** Maximum report range—limits the number of chart buckets. */
 export const MAX_REPORT_RANGE_DAYS = 366;
@@ -138,9 +139,16 @@ function latestEndPipeline(match: Document): Document[] {
   ];
 }
 
-/** Restricts a subscriptions pipeline to periods listing the gym (all when omitted). */
+/** Visible periods, restricted to this gym when one is specified. */
 export function gymScopeStages(gymId?: string | undefined): Document[] {
-  return gymId ? [{ $match: { gymIds: new ObjectId(gymId) } }] : [];
+  return [
+    {
+      $match: {
+        ...visibleSubscriptionFilter,
+        ...(gymId ? { gymIds: new ObjectId(gymId) } : {}),
+      },
+    },
+  ];
 }
 
 /**
@@ -241,6 +249,7 @@ export async function buildReportSummary(
     database.collection("subscriptions").countDocuments({
       gymIds: new ObjectId(gymId),
       createdAt: { $gte: from, $lte: to },
+      ...visibleSubscriptionFilter,
     }),
     lapsedMembersStages({ from, to }, gymId, database).then((stages) =>
       countFrom(database, "subscriptions", stages),

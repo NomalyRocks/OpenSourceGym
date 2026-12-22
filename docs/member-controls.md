@@ -137,3 +137,17 @@ and its membership and health records, and clears its personal data from
 retained financial, entry and audit records. The API writes one approval audit
 row per request and clears the request's email, name and reason when it marks
 the request approved.
+
+The startup repair also strips private fields from already-detached legacy
+entry events. For detached payments it redacts only labels proven to come
+from a custom sale (stored package provenance or the matching sale audit).
+It preserves financial amounts and catalog snapshots. An old detached label
+with neither source of provenance is unchanged: the operator must verify its
+origin before deciding whether to redact it rather than risk removing a
+legitimate historical catalog label.
+
+Replacing a profile photo places the previous public object on a durable
+cleanup list in the same write that activates the replacement. The API retries
+failed storage deletions without requiring another upload. Removing a photo
+also sweeps older objects under that account's photo prefix before returning
+success.

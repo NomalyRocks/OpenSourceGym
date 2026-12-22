@@ -8,7 +8,7 @@ export default defineConfig(({ mode }) => {
     plugins: [react()],
     server: {
       proxy: {
-        "/api": env.VITE_API_PROXY ?? "http://localhost:3000",
+        "/api": env.VITE_API_PROXY ?? "http://127.0.0.1:3000",
       },
     },
   };

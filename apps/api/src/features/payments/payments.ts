@@ -11,10 +11,14 @@ import {
 } from "../subscriptions/subscriptions.js";
 import { balanceFromPaid, fitsBalance } from "./balance.js";
 import {
+  REDACTED_CUSTOM_SALE_LABEL,
   paymentCollection,
   sumPaidBySubscription,
+  type PaymentFields,
   type PaymentDocument,
 } from "./paymentStore.js";
+
+export { REDACTED_CUSTOM_SALE_LABEL } from "./paymentStore.js";
 
 export interface RecordPaymentInput {
   subscriptionId: ObjectId;
@@ -150,7 +154,7 @@ export async function recordPayment(
         sale.priceMinor,
         before.paidMinor + input.amountMinor,
       );
-      const doc = {
+      const doc: PaymentFields = {
         subscriptionId: input.subscriptionId,
         userId: subscription.userId.toHexString(),
         gymId: input.gymId,
@@ -165,6 +169,7 @@ export async function recordPayment(
         packageId: sale.packageId,
         requestId: input.requestId,
         balanceMinorAfter: standing.balanceMinor,
+        paymentAuditPending: true,
         void: null,
       };
       await assertOwned();
@@ -263,7 +268,11 @@ export async function voidPayment(
       const auditId = new Oid();
       const voided = await payments.findOneAndUpdate(
         { _id: id, userId: payment.userId, void: null },
-        { $set: { void: { at: new Date(), by, reason, auditId } } },
+        {
+          $set: {
+            void: { at: new Date(), by, reason, auditId, auditPending: true },
+          },
+        },
         { returnDocument: "after" },
       );
       if (!voided) return { status: "not-found" };
@@ -353,6 +362,7 @@ export async function anonymisePaymentsForUser(
   userId: string,
   database: Db = db,
   customSaleIds: readonly string[] = [],
+  catalogSaleIds: readonly string[] = [],
 ): Promise<number> {
   const result = await paymentCollection(database).updateMany({ userId }, [
     {
@@ -365,9 +375,24 @@ export async function anonymisePaymentsForUser(
               $or: [
                 { $eq: [{ $type: "$packageId" }, "null"] },
                 { $in: [{ $toString: "$subscriptionId" }, customSaleIds] },
+                {
+                  $and: [
+                    { $ne: [{ $type: "$packageId" }, "objectId"] },
+                    {
+                      $not: [
+                        {
+                          $in: [
+                            { $toString: "$subscriptionId" },
+                            catalogSaleIds,
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
               ],
             },
-            "Custom subscription",
+            REDACTED_CUSTOM_SALE_LABEL,
             "$packageName",
           ],
         },
@@ -381,5 +406,28 @@ export async function anonymisePaymentsForUser(
       },
     },
   ]);
+  return result.modifiedCount;
+}
+
+/** Repairs already detached legacy rows only when their precise sale is known to be custom. */
+export async function redactDetachedCustomSaleLabels(
+  customSaleIds: readonly string[],
+  database: Db = db,
+): Promise<number> {
+  const ids = customSaleIds
+    .filter((id) => Oid.isValid(id))
+    .map((id) => new Oid(id));
+  if (!ids.length) return 0;
+  const result = await paymentCollection(database).updateMany(
+    {
+      userId: { $type: "null" },
+      subscriptionId: { $in: ids },
+      $or: [
+        { packageId: { $exists: false } },
+        { packageId: { $type: "null" } },
+      ],
+    },
+    { $set: { packageName: REDACTED_CUSTOM_SALE_LABEL } },
+  );
   return result.modifiedCount;
 }

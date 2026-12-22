@@ -27,6 +27,7 @@ const PROFILE_PHOTO_LOCK_TTL_MS = 30_000;
 // endpoint has a separate per-user limit.
 const PROFILE_PHOTO_UPLOADS_PER_WINDOW = 10;
 const PROFILE_PHOTO_RATE_WINDOW_SECONDS = 3600;
+const PROFILE_PHOTO_CLEANUP_INTERVAL_MS = 60_000;
 
 const inputFormats = new Map([
   ["image/jpeg", "jpeg"],
@@ -303,8 +304,16 @@ export async function storeUserProfilePhoto(
       try {
         await assertOwned();
         const result = await users.updateOne(
-          { _id: objectId },
-          { $set: { profilePhotoKey: key, profilePhotoUpdatedAt: updatedAt } },
+          {
+            _id: objectId,
+            profilePhotoKey: existingKey ?? { $not: { $type: "string" } },
+          },
+          {
+            $set: { profilePhotoKey: key, profilePhotoUpdatedAt: updatedAt },
+            ...(existingKey
+              ? { $addToSet: { profilePhotoCleanupKeys: existingKey } }
+              : {}),
+          },
         );
         if (result.matchedCount !== 1) throw new Error("User not found.");
       } catch (error) {
@@ -322,14 +331,13 @@ export async function storeUserProfilePhoto(
         throw error;
       }
 
-      // Only after the row commits: deleting first would leave the member with a
-      // broken photo if the write failed. A failure here costs an orphaned object,
-      // never a broken profile, so it is logged rather than surfaced.
-      if (existingKey && existingKey !== key) {
+      // Retire the old key in the same write that changes the active key.
+      // An unavailable bucket or process restart cannot lose the cleanup task.
+      if (existingKey) {
         try {
-          await deleteProfilePhotoObject(existingKey);
-        } catch (error) {
-          console.error("Previous profile photo deletion failed", error);
+          await deleteRetiredPhoto(objectId, existingKey);
+        } catch {
+          console.error("Previous profile photo deletion deferred");
         }
       }
 
@@ -340,46 +348,29 @@ export async function storeUserProfilePhoto(
 }
 
 export async function removeUserProfilePhoto(userId: string): Promise<void> {
-  await withAccountMutation(userId, () =>
-    withProfilePhotoLock(userId, async () => {
-      const users = userCollection();
-      const objectId = new ObjectId(userId);
-      const user = await users.findOne(
-        { _id: objectId },
-        { projection: { profilePhotoKey: 1 } },
-      );
-      if (!user?.profilePhotoKey) return;
-
-      // DELIBERATELY THE OPPOSITE ORDER from storeUserProfilePhoto, which deletes
-      // only after the row commits. There the risk being avoided is a member left
-      // with a broken photo; here the whole point of the operation is that the
-      // object stops being served, and the bucket is public with no signature and
-      // no expiry. Unsetting first and then failing to delete would report success
-      // while leaving the photo permanently retrievable by anyone who has the URL.
-      // The residual failure mode is the mild one: a delete that succeeds and an
-      // update that throws leaves the row pointing at a key that 404s, which the
-      // next retry of this same call repairs.
-      await deleteProfilePhotoObject(user.profilePhotoKey);
-      const result = await users.updateOne(
-        { _id: objectId },
-        { $unset: { profilePhotoKey: "", profilePhotoUpdatedAt: "" } },
-      );
-      if (result.matchedCount !== 1) throw new Error("User not found.");
-    }),
-  );
+  await withAccountMutation(userId, () => sweepProfilePhotos(userId, true));
 }
 
 export async function deleteUserProfilePhotoForAccountDeletion(
   userId: string,
 ): Promise<void> {
+  await sweepProfilePhotos(userId, false);
+}
+
+async function sweepProfilePhotos(
+  userId: string,
+  remove: boolean,
+): Promise<void> {
   if (!/^[0-9a-f]{24}$/.test(userId)) {
-    throw new Error("Account deletion requires a canonical user id.");
+    throw new Error("Profile photo cleanup requires a canonical user id.");
   }
   const prefix = `profile-photos/${userId}/`;
   await withProfilePhotoLock(userId, async (assertOwned) => {
-    const user = await userCollection().findOne(
-      { _id: new ObjectId(userId) },
-      { projection: { profilePhotoKey: 1 } },
+    const users = userCollection();
+    const objectId = new ObjectId(userId);
+    const user = await users.findOne(
+      { _id: objectId },
+      { projection: { profilePhotoKey: 1, profilePhotoCleanupKeys: 1 } },
     );
     const intents = profilePhotoUploadIntents();
     const outstanding = await intents.find({ userId }).toArray();
@@ -388,14 +379,15 @@ export async function deleteUserProfilePhotoForAccountDeletion(
     if (
       !outstanding.length &&
       !user?.profilePhotoKey &&
+      !user?.profilePhotoCleanupKeys?.length &&
       !Object.values(env.r2).some(Boolean)
     )
       return;
 
     const config = getR2Config();
     const client = getR2Client(config);
-    const keys = new Set<string>();
-    if (user?.profilePhotoKey && !user.profilePhotoKey.startsWith(prefix)) {
+    const keys = new Set(user?.profilePhotoCleanupKeys ?? []);
+    if (user?.profilePhotoKey) {
       keys.add(user.profilePhotoKey);
     }
 
@@ -438,6 +430,11 @@ export async function deleteUserProfilePhotoForAccountDeletion(
       keys.add(intent._id);
     }
 
+    if (remove && user?.profilePhotoKey) {
+      // A failed removal of an older object must not break the current picture.
+      keys.delete(user.profilePhotoKey);
+      if (!unresolved) keys.add(user.profilePhotoKey);
+    }
     for (const key of keys) {
       await assertOwned();
       await deleteProfilePhotoObject(key);
@@ -445,5 +442,91 @@ export async function deleteUserProfilePhotoForAccountDeletion(
     }
     if (unresolved)
       throw new Error("A profile photo upload has not been reconciled.");
+    if (user) {
+      await assertOwned();
+      await users.updateOne(
+        { _id: objectId },
+        {
+          $unset: {
+            profilePhotoCleanupKeys: "",
+            ...(remove
+              ? { profilePhotoKey: "", profilePhotoUpdatedAt: "" }
+              : {}),
+          },
+        },
+      );
+    }
   });
+}
+
+async function deleteRetiredPhoto(
+  userId: ObjectId,
+  key: string,
+): Promise<boolean> {
+  const users = userCollection();
+  const retired = {
+    _id: userId,
+    profilePhotoKey: { $ne: key },
+    profilePhotoCleanupKeys: key,
+  };
+  if (!(await users.findOne(retired, { projection: { _id: 1 } }))) return false;
+  // Keys are never reused, so racing workers may both delete the same retired
+  // object, but it cannot become the active picture again between read and delete.
+  await deleteProfilePhotoObject(key);
+  await users.updateOne(retired, { $pull: { profilePhotoCleanupKeys: key } });
+  return true;
+}
+
+export interface ProfilePhotoCleanupReaper {
+  runOnce(): Promise<number>;
+  stop(): Promise<void>;
+}
+
+export function startProfilePhotoCleanupReaper(): ProfilePhotoCleanupReaper {
+  let stopped = false;
+  let inFlight: Promise<number> | undefined;
+
+  async function sweep(): Promise<number> {
+    if (stopped || !Object.values(env.r2).every(Boolean)) return 0;
+    let removed = 0;
+    const pending = userCollection().find(
+      { "profilePhotoCleanupKeys.0": { $exists: true } },
+      { projection: { profilePhotoCleanupKeys: 1 }, batchSize: 64 },
+    );
+    for await (const user of pending) {
+      if (stopped) break;
+      for (const key of user.profilePhotoCleanupKeys ?? []) {
+        if (stopped) break;
+        try {
+          if (await deleteRetiredPhoto(user._id, key)) removed++;
+        } catch {
+          // Do not log the key of a publicly reachable picture.
+          console.error("Retired profile photo deletion deferred");
+        }
+      }
+    }
+    return removed;
+  }
+
+  function runOnce(): Promise<number> {
+    return (inFlight ??= sweep().finally(() => {
+      inFlight = undefined;
+    }));
+  }
+
+  const timer = setInterval(() => {
+    void runOnce().catch(() =>
+      console.error("Profile photo cleanup sweep failed"),
+    );
+  }, PROFILE_PHOTO_CLEANUP_INTERVAL_MS);
+  timer.unref();
+
+  return {
+    runOnce,
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      await inFlight?.catch(() => {});
+    },
+  };
 }

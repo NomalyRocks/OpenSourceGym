@@ -42,7 +42,16 @@ import { renameLegacyConsentFields } from "./repairs/consentFieldRename.js";
 import { getLegalConfig } from "./features/settings/legal.js";
 import { backfillLegacyUserPhones } from "./repairs/phoneBackfill.js";
 import { repairLegacySubscriptionOverlaps } from "./features/subscriptions/subscriptions.js";
-import { assertProductionProfilePhotoConfig } from "./features/profilePhoto/profilePhoto.js";
+import {
+  assertProductionProfilePhotoConfig,
+  startProfilePhotoCleanupReaper,
+  type ProfilePhotoCleanupReaper,
+} from "./features/profilePhoto/profilePhoto.js";
+import {
+  startBillingAuditReconciler,
+  type BillingAuditReconciler,
+} from "./features/payments/auditRecovery.js";
+import { redactLegacyDetachedData } from "./repairs/redactLegacyDetachedData.js";
 import { sendApiError } from "./core/apiError.js";
 import { resumeLegacyAccountDeletions } from "./repairs/resumeLegacyAccountDeletions.js";
 import { redactSharingAuditDevices } from "./repairs/redactSharingAuditDevices.js";
@@ -194,6 +203,8 @@ let entryEventConsumer: EntryEventConsumer | null = null;
 let reminderScheduler: RenewalReminderScheduler | null = null;
 let occupancyReaper: OccupancyReaper | null = null;
 let freezeReaper: FreezeReaper | null = null;
+let billingAuditReconciler: BillingAuditReconciler | null = null;
+let profilePhotoCleanupReaper: ProfilePhotoCleanupReaper | null = null;
 
 async function main() {
   assertProductionProfilePhotoConfig();
@@ -204,6 +215,7 @@ async function main() {
   await ensureIndexes();
   await redactSharingAuditDevices();
   await resumeLegacyAccountDeletions();
+  await redactLegacyDetachedData();
   await seedLegacyMonthPackages();
   await connectRedis();
   await repairLegacySubscriptionOverlaps();
@@ -214,6 +226,8 @@ async function main() {
   reminderScheduler = startRenewalReminderScheduler();
   occupancyReaper = startOccupancyReaper();
   freezeReaper = startFreezeReaper();
+  billingAuditReconciler = startBillingAuditReconciler();
+  profilePhotoCleanupReaper = startProfilePhotoCleanupReaper();
   server.listen(env.port, env.host, () => {
     console.log(`opengym-api listening on :${env.port}`);
   });
@@ -262,6 +276,14 @@ async function shutdown(signal: string): Promise<void> {
   );
   await step("turnstile event consumer", 5000, () =>
     entryEventConsumer ? entryEventConsumer.stop() : Promise.resolve(),
+  );
+  await step("billing audit reconciler", 5000, () =>
+    billingAuditReconciler ? billingAuditReconciler.stop() : Promise.resolve(),
+  );
+  await step("profile photo cleanup reaper", 5000, () =>
+    profilePhotoCleanupReaper
+      ? profilePhotoCleanupReaper.stop()
+      : Promise.resolve(),
   );
   await step("redis", 3000, () => redis.quit().then(() => undefined));
   try {
