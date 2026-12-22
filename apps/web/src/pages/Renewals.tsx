@@ -122,62 +122,64 @@ export function Renewals() {
       {notice && <div className="msg">{notice}</div>}
 
       <div className="panel">
-        <table>
-          <thead>
-            <tr>
-              <th>{t("Full name")}</th>
-              <th>{t("Phone")}</th>
-              <th>{t("Email")}</th>
-              <th>{t("Ends on")}</th>
-              <th>{t("Days left")}</th>
-              <th>{t("Last reminder")}</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {members.map((member) => (
-              <tr key={member.userId}>
-                <td>
-                  {member.firstName} {member.lastName}
-                </td>
-                <td>{member.phone}</td>
-                <td>{member.email}</td>
-                <td>{new Date(member.endsAt).toLocaleDateString(locale)}</td>
-                <td>
-                  {member.remainingDays === 0
-                    ? t("Today")
-                    : member.remainingDays}
-                </td>
-                <td>
-                  {member.lastReminderAt
-                    ? new Date(member.lastReminderAt).toLocaleString(locale)
-                    : t("Never")}
-                </td>
-                <td>
-                  <button
-                    className="ghost"
-                    onClick={() => void remind(member)}
-                    disabled={sendingFor !== null}
-                  >
-                    {sendingFor === member.userId
-                      ? t("Sending…")
-                      : t("Send reminder")}
-                  </button>
-                </td>
-              </tr>
-            ))}
-            {members.length === 0 && !error && !loading && (
+        <div className="table-scroll">
+          <table>
+            <thead>
               <tr>
-                <td colSpan={7}>{t("No upcoming renewals.")}</td>
+                <th>{t("Full name")}</th>
+                <th>{t("Phone")}</th>
+                <th>{t("Email")}</th>
+                <th>{t("Ends on")}</th>
+                <th>{t("Days left")}</th>
+                <th>{t("Last reminder")}</th>
+                <th />
               </tr>
-            )}
-            {loading && (
-              <tr>
-                <td colSpan={7}>{t("Loading…")}</td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {members.map((member) => (
+                <tr key={member.userId}>
+                  <td>
+                    {member.firstName} {member.lastName}
+                  </td>
+                  <td>{member.phone}</td>
+                  <td>{member.email}</td>
+                  <td>{new Date(member.endsAt).toLocaleDateString(locale)}</td>
+                  <td>
+                    {member.remainingDays === 0
+                      ? t("Today")
+                      : member.remainingDays}
+                  </td>
+                  <td>
+                    {member.lastReminderAt
+                      ? new Date(member.lastReminderAt).toLocaleString(locale)
+                      : t("Never")}
+                  </td>
+                  <td>
+                    <button
+                      className="ghost"
+                      onClick={() => void remind(member)}
+                      disabled={sendingFor !== null}
+                    >
+                      {sendingFor === member.userId
+                        ? t("Sending…")
+                        : t("Send reminder")}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {members.length === 0 && !error && !loading && (
+                <tr>
+                  <td colSpan={7}>{t("No upcoming renewals.")}</td>
+                </tr>
+              )}
+              {loading && (
+                <tr>
+                  <td colSpan={7}>{t("Loading…")}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
         {nextCursor && (
           <button
             onClick={() => void load(nextCursor)}
