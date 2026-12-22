@@ -150,4 +150,5 @@ Replacing a profile photo places the previous public object on a durable
 cleanup list in the same write that activates the replacement. The API retries
 failed storage deletions without requiring another upload. Removing a photo
 also sweeps older objects under that account's photo prefix before returning
-success.
+success. An upload whose outcome is unknown does not block removal; the API
+deletes its object in the background once the upload is an hour old.

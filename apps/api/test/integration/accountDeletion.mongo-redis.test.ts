@@ -730,6 +730,82 @@ test(
       );
 
       await t.test(
+        "an unresolved upload does not block photo removal and is cleaned up later",
+        async () => {
+          const member = await createUser();
+          const prefix = `profile-photos/${member.id}/`;
+          const active = prefix + "current.jpg";
+          const pending = prefix + "pending.jpg";
+          const intents = db.collection<{
+            _id: string;
+            userId: string;
+            confirmed: boolean;
+            createdAt: Date;
+          }>("profile_photo_uploads");
+          objects.add(active);
+          await users.updateOne(
+            { _id: member.oid },
+            { $set: { profilePhotoKey: active } },
+          );
+          await intents.insertOne({
+            _id: pending,
+            userId: member.id,
+            confirmed: false,
+            createdAt: new Date(),
+          });
+          const reaper = startProfilePhotoCleanupReaper();
+          try {
+            assert.equal(
+              (await call(member.cookie, "DELETE", "/me/profile-photo")).status,
+              200,
+            );
+            assert.ok(!objects.has(active));
+            assert.equal(
+              (await users.findOne({ _id: member.oid }))?.profilePhotoKey,
+              undefined,
+            );
+
+            // The timed-out upload may still land, so its record must survive.
+            objects.add(pending);
+            await reaper.runOnce();
+            assert.ok(await intents.findOne({ _id: pending }));
+            const old = new Date(Date.now() - 2 * 60 * 60_000);
+            await intents.updateOne(
+              { _id: pending },
+              { $set: { createdAt: old } },
+            );
+            failKey = pending;
+            await reaper.runOnce();
+            assert.ok(await intents.findOne({ _id: pending }));
+            failKey = undefined;
+            await reaper.runOnce();
+            assert.ok(!objects.has(pending));
+            assert.equal(await intents.findOne({ _id: pending }), null);
+
+            // A stale record can also name the picture that is in use.
+            objects.add(active);
+            await users.updateOne(
+              { _id: member.oid },
+              { $set: { profilePhotoKey: active } },
+            );
+            await intents.insertOne({
+              _id: active,
+              userId: member.id,
+              confirmed: true,
+              createdAt: old,
+            });
+            await reaper.runOnce();
+            assert.ok(objects.has(active));
+            assert.equal(await intents.findOne({ _id: active }), null);
+          } finally {
+            await reaper.stop();
+            failKey = undefined;
+            objects.clear();
+          }
+        },
+      );
+
+      await t.test(
         "photo removal also removes earlier orphaned keys before reporting success",
         async () => {
           const member = await createUser();

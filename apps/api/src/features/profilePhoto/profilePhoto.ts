@@ -433,14 +433,17 @@ async function sweepProfilePhotos(
     if (remove && user?.profilePhotoKey) {
       // A failed removal of an older object must not break the current picture.
       keys.delete(user.profilePhotoKey);
-      if (!unresolved) keys.add(user.profilePhotoKey);
+      keys.add(user.profilePhotoKey);
     }
     for (const key of keys) {
       await assertOwned();
       await deleteProfilePhotoObject(key);
       await intents.deleteOne({ _id: key, confirmed: true });
     }
-    if (unresolved)
+    // Removing a picture must not wait for an upload that never settled: its
+    // intent stays, and the reaper deletes the object if it lands later. Account
+    // deletion does wait, because it ends with the account itself.
+    if (unresolved && !remove)
       throw new Error("A profile photo upload has not been reconciled.");
     if (user) {
       await assertOwned();
@@ -477,6 +480,17 @@ async function deleteRetiredPhoto(
   return true;
 }
 
+/** Settles an upload that ended without either activating or deleting its object. */
+async function settleStaleUpload(userId: string, key: string): Promise<void> {
+  const active = await userCollection().findOne(
+    { _id: new ObjectId(userId), profilePhotoKey: key },
+    { projection: { _id: 1 } },
+  );
+  // Too old to still be activated, so an unused key stays unused.
+  if (!active) await deleteProfilePhotoObject(key);
+  await profilePhotoUploadIntents().deleteOne({ _id: key });
+}
+
 export interface ProfilePhotoCleanupReaper {
   runOnce(): Promise<number>;
   stop(): Promise<void>;
@@ -503,6 +517,17 @@ export function startProfilePhotoCleanupReaper(): ProfilePhotoCleanupReaper {
           // Do not log the key of a publicly reachable picture.
           console.error("Retired profile photo deletion deferred");
         }
+      }
+    }
+    const uploads = profilePhotoUploadIntents().find({
+      createdAt: { $lt: new Date(Date.now() - UPLOAD_INTENT_STALE_MS) },
+    });
+    for await (const upload of uploads) {
+      if (stopped) break;
+      try {
+        await settleStaleUpload(upload.userId, upload._id);
+      } catch {
+        console.error("Stale profile photo upload cleanup deferred");
       }
     }
     return removed;
