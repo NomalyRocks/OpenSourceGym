@@ -1,6 +1,7 @@
 import type { ObjectId, Db, Document } from "mongodb";
 import { db } from "../../core/db.js";
 import { freezeCollection } from "./freezeCredit.js";
+import { visibleSubscriptionFilter } from "../subscriptions/subscriptionVisibility.js";
 
 /**
  * Members with an open freeze (`endedAt: null`, at most one per member).
@@ -92,7 +93,11 @@ export async function countFrozenMembers(
   const periods = await database
     .collection("subscriptions")
     .find(
-      { userId: { $in: frozenIds }, startsAt: { $lte: now } },
+      {
+        userId: { $in: frozenIds },
+        startsAt: { $lte: now },
+        ...visibleSubscriptionFilter,
+      },
       { projection: { userId: 1, endsAt: 1, gymIds: 1 } },
     )
     .toArray();

@@ -95,7 +95,9 @@ reacquiring the subscription lock during the gate's freeze settlement or unfreez
 Reception re-reads the target while holding the lifecycle lock and awaits both
 the entry-event insert and final audit before releasing it. Deletion keeps the
 same lock through its erasure and audit sweeps. A missing or anonymised target
-returns `404 USER_NOT_FOUND`; a lock timeout returns `503 SUBSCRIPTION_BUSY`.
+returns `404 USER_NOT_FOUND`; on entry a lock timeout returns
+`503 SUBSCRIPTION_BUSY`. An exit proceeds without the lock instead, and its
+event and audit rows omit the target identity and staff text.
 Those refusals omit target identity and staff text from their logs. Other
 refusals, including rate limits and malformed requests carrying a valid target
 ID, follow the same lifecycle serialization. QR event queueing is unchanged.

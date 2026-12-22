@@ -158,13 +158,14 @@ docker compose -f docker-compose.prod.yml exec -T mongo mongosh \
 
 ## Optional Redis RDB backup and restore
 
-First, check the queue length and the dead-letter list:
+Check the waiting, processing, and dead-letter lists.
 
 ```bash
 set -a
 . ./.env
 set +a
 docker compose -f docker-compose.prod.yml exec -T redis redis-cli LLEN og:entry-events
+docker compose -f docker-compose.prod.yml exec -T redis redis-cli LLEN og:entry-events:processing
 docker compose -f docker-compose.prod.yml exec -T redis redis-cli LLEN og:entry-events:dead
 ```
 
@@ -172,6 +173,15 @@ docker compose -f docker-compose.prod.yml exec -T redis redis-cli LLEN og:entry-
 `docker-compose.prod.yml` sets on the redis service, so the password never
 reaches the process arguments where the container's process list would expose
 it. Do not add `-a "$REDIS_PASSWORD"` back to these commands.
+
+Run one API process as the queue consumer. It moves events to the processing
+list before writing them to MongoDB, using the event ID as the MongoDB document
+ID. On startup it retries the processing and dead-letter lists once, before
+the waiting list. An event that still fails returns to the dead-letter list.
+A restored queue can replay events already present in MongoDB without adding
+duplicate rows. Legacy queue records get an ID when they are first processed.
+The guarantee begins after Redis accepts the event and depends on Redis
+persistence. Restoring an older Redis snapshot can lose later enqueues.
 
 To take an RDB backup, have Redis write a synchronous snapshot and copy the file
 to the host:

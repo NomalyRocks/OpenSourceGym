@@ -3,31 +3,30 @@ import { env } from "../core/env.js";
 export const INITIAL_ADMIN_EMAIL = "admin@opengym.local";
 
 /**
- * Development only. A fixed password keeps `pnpm dev` usable against an empty
- * database without any configuration, and it is worthless to an attacker
- * because a development install is not meant to be reachable.
+ * The development default keeps a local install usable against an empty database.
  */
 export const DEV_INITIAL_ADMIN_PASSWORD = "admin1234";
 
-/**
- * Applies to the operator-supplied production password only; the development
- * default is deliberately shorter and is never used in production.
- */
+/** Minimum for a new bootstrap credential on a network-accessible deployment. */
 export const INITIAL_ADMIN_PASSWORD_MIN_LENGTH = 12;
 
-/**
- * Resolves the password the very first administrator is created with.
- *
- * Production has NO default. A shipped default would mean every fresh or reset
- * deployment briefly accepts a password published in this repository, and
- * `mustChangePassword` does not close that window: the flag guarantees the
- * password is replaced, not that the operator is the one replacing it (the
- * initial-password route is exempt from the flag by design). So an unset
- * INITIAL_ADMIN_PASSWORD fails the boot instead of seeding a known account.
- */
+export interface BootstrapProfile {
+  nodeEnv: string;
+  allowDevLan?: boolean;
+}
+
+export function requiresPrivateBootstrapCredential({
+  nodeEnv,
+  allowDevLan,
+}: BootstrapProfile): boolean {
+  return nodeEnv === "production" || allowDevLan === true;
+}
+
+/** Resolves the password used to create the first operator credential. */
 export function resolveInitialAdminPassword(): string {
   return resolveInitialAdminPasswordFrom({
     nodeEnv: env.nodeEnv,
+    allowDevLan: env.allowDevLan,
     supplied: env.initialAdminPassword,
   });
 }
@@ -35,21 +34,21 @@ export function resolveInitialAdminPassword(): string {
 /** Pure form of {@link resolveInitialAdminPassword}, so tests can vary the environment. */
 export function resolveInitialAdminPasswordFrom({
   nodeEnv,
+  allowDevLan,
   supplied,
-}: {
-  nodeEnv: string;
-  supplied: string | undefined;
-}): string {
-  if (nodeEnv !== "production") {
+}: BootstrapProfile & { supplied: string | undefined }): string {
+  if (!requiresPrivateBootstrapCredential({ nodeEnv, allowDevLan })) {
     return supplied ?? DEV_INITIAL_ADMIN_PASSWORD;
   }
 
   if (!supplied) {
+    const where =
+      nodeEnv === "production"
+        ? "in production"
+        : "when development LAN access is enabled";
     throw new Error(
-      "INITIAL_ADMIN_PASSWORD must be set in production: no administrator " +
-        "exists yet and this deployment ships no default bootstrap password. " +
-        "Generate one with `openssl rand -base64 24`, set it in the " +
-        "environment, and start the API again.",
+      `INITIAL_ADMIN_PASSWORD must be set ${where} to create the initial owner credential. ` +
+        "Set a new operator-chosen password and start the API again.",
     );
   }
 

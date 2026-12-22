@@ -1,4 +1,6 @@
 const tr = {
+  "This subscription period is being cancelled.":
+    "Bu üyelik dönemi iptal ediliyor.",
   "Switch language to Turkish": "Dili Türkçe yap",
   "Switch language to English": "Dili İngilizce yap",
   "Hide password": "Şifreyi gizle",
@@ -171,13 +173,23 @@ const tr = {
     "Salon konumunda görünmüyorsunuz. Geçiş yalnızca salonda yapılabilir.",
   "The turnstile is offline. Please contact reception.":
     "Turnike bağlantısı yok. Lütfen resepsiyona başvurun.",
-  "Only member accounts can create a deletion request.":
-    "Yalnızca üye hesapları silme talebi oluşturabilir.",
+  "Account deletion is already in progress.":
+    "Hesap silme işlemi zaten devam ediyor.",
+  "Resolve the member's deletion request before changing their role.":
+    "Üyenin rolünü değiştirmeden önce silme talebini sonuçlandırın.",
+  "Account deletion applies only to members.":
+    "Hesap silme işlemi yalnızca üyeler için geçerlidir.",
   "You already have a pending deletion request.":
     "Zaten bekleyen bir silme talebiniz var.",
   "No pending deletion request was found.":
     "Bekleyen bir silme talebi bulunamadı.",
   "The photo can be up to 10 MB.": "Fotoğraf en fazla 10 MB olabilir.",
+  "An initial password change is not required.":
+    "İlk şifre değişikliği gerekmiyor.",
+  "The new password must differ from the current password.":
+    "Yeni şifre mevcut şifreden farklı olmalıdır.",
+  "The authentication request is too large.":
+    "Kimlik doğrulama isteği çok büyük.",
   "No photo data was provided.": "Fotoğraf verisi gönderilmedi.",
   "The selected file is not a valid photo.":
     "Seçilen dosya geçerli bir fotoğraf değil.",

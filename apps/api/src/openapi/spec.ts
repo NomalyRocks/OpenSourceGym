@@ -101,6 +101,10 @@ const jsonBody = (schema: z.ZodType): ZodOpenApiRequestBodyObject => ({
 
 const authErrorResponse = jsonResponse("Authentication error", authErrorSchema);
 const apiErrorResponse = jsonResponse("OpenGym API error", apiErrorSchema);
+const authBodyTooLargeResponse = jsonResponse(
+  "Request exceeds 64 KiB (AUTH_BODY_TOO_LARGE at the API)",
+  apiErrorSchema,
+);
 
 const protectedResponses = (
   success: Record<string, ZodOpenApiResponseObject>,
@@ -359,6 +363,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         ),
         requestBody: jsonBody(signUpRequestSchema),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("User created", signUpResponseSchema),
           "400": authErrorResponse,
           "422": authErrorResponse,
@@ -378,6 +383,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         ),
         requestBody: jsonBody(signInRequestSchema),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("Session created", signInResponseSchema),
           "401": authErrorResponse,
           "403": authErrorResponse,
@@ -395,6 +401,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
           "BetterAuth invalidates the current session cookie",
         ),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("Session ended", otpSuccessSchema),
           "401": authErrorResponse,
         },
@@ -412,6 +419,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         ),
         requestBody: jsonBody(sendOtpRequestSchema),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse(
             "Code delivery request processed",
             otpSuccessSchema,
@@ -433,6 +441,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         ),
         requestBody: jsonBody(verifyEmailOtpRequestSchema),
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("Email verified", verifyEmailOtpResponseSchema),
           "400": authErrorResponse,
           "403": authErrorResponse,
@@ -447,13 +456,39 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Get current session",
         ...requiredRole(
           "none; returns a session when the session cookie is present",
-          "BetterAuth returns the current session and user record, or null",
+          "Returns the current session and user record, or null when absent or revoked",
           false,
         ),
         requestParams: { query: getSessionQuery },
         security: [{ sessionCookie: [] }, {}],
         responses: {
+          "413": authBodyTooLargeResponse,
           "200": jsonResponse("Session or null", getSessionResponseSchema),
+        },
+      },
+    },
+    "/api/auth/email-otp/reset-password": {
+      post: {
+        tags: ["auth"],
+        operationId: "resetPasswordWithEmailOtp",
+        summary: "Reset password with an email code",
+        description:
+          "Records a durable session cutoff and revokes existing sessions before writing the new password.",
+        requestBody: jsonBody(
+          z.object({
+            email: z.email(),
+            otp: z.string(),
+            password: z.string().min(8),
+          }),
+        ),
+        responses: {
+          "200": jsonResponse(
+            "Password reset",
+            z.object({ success: z.literal(true) }),
+          ),
+          "400": authErrorResponse,
+          "413": authBodyTooLargeResponse,
+          "429": authErrorResponse,
         },
       },
     },
@@ -464,12 +499,14 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Change initial sign-in password",
         ...requiredRole(
           "owner | admin | staff | member",
-          "Completes the mandatory initial password change",
+          "Requires mustChangePassword to be true and a different new password. Reserves up to five verification attempts in 15 minutes. Success clears the counter and revokes other sessions while preserving this one.",
         ),
         requestBody: jsonBody(initialPasswordRequestSchema),
         responses: protectedResponses({
           "200": jsonResponse("Password changed", okSchema),
-          "400": apiErrorResponse,
+          "400": jsonResponse("Invalid or unchanged password", apiErrorSchema),
+          "429": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },
@@ -599,7 +636,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Open a deletion request on a member's behalf",
         ...requiredRole(
           "owner | admin | staff",
-          "Creates a pending request recording who asked and why; only an owner can approve it",
+          "Creates a pending request under the member lifecycle guard. Only an owner can approve it.",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(createMemberDeletionRequestSchema),
@@ -608,6 +645,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
           "400": apiErrorResponse,
           "404": apiErrorResponse,
           "409": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },
@@ -618,7 +656,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Change user role",
         ...requiredRole(
           "owner",
-          "Assigns a role to the target user; mfaCode and mfaMethod are required for an MFA-enabled administrator",
+          "Assignments preserve scope between admin and staff. Transitions involving owner or member clear scope. An MFA-enabled owner must supply mfaCode and mfaMethod and has five verification attempts in 15 minutes.",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(roleRequestSchema),
@@ -674,7 +712,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Record a payment against a sold period",
         ...requiredRole(
           "owner | admin | staff (gymId in scope and on the period)",
-          "Runs under the member's subscription lock; amountMinor above the balance is PAYMENT_EXCEEDS_BALANCE. A repeated requestId returns the existing payment. Errors: SUBSCRIPTION_UNPRICED, PAYMENT_GYM_NOT_ON_PERIOD, REQUEST_ID_CONFLICT",
+          "Runs under the member's subscription lock; amountMinor above the balance is PAYMENT_EXCEEDS_BALANCE. A repeated requestId returns the existing payment and repairs a missing audit row. Errors: SUBSCRIPTION_CANCELLING, SUBSCRIPTION_UNPRICED, PAYMENT_GYM_NOT_ON_PERIOD, REQUEST_ID_CONFLICT",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(recordPaymentRequestSchema),
@@ -694,7 +732,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Change the promised payment date of a period",
         ...requiredRole(
           "owner | admin (a gym of the period must be in scope)",
-          "Sets or clears nextPaymentDue; the price and payments are untouched",
+          "Sets or clears nextPaymentDue. Pending cancellation returns SUBSCRIPTION_CANCELLING",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(updateSubscriptionSaleRequestSchema),
@@ -713,7 +751,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Void a payment",
         ...requiredRole(
           "owner | admin (the payment's gym must be in scope)",
-          "Under the member's subscription lock, shared with account erasure. Erased members return PAYMENT_NOT_FOUND. Once only (PAYMENT_ALREADY_VOIDED); a voided payment no longer counts toward the balance or cash totals",
+          "Under the member's subscription lock, shared with account erasure. Erased members return PAYMENT_NOT_FOUND. A repeated void repairs a missing audit before returning PAYMENT_ALREADY_VOIDED. Voided payments are excluded from the balance and cash totals",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(voidPaymentRequestSchema),
@@ -911,7 +949,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Cancel a subscription period that has not started",
         ...requiredRole(
           "owner | admin | staff (access to every gym on the period)",
-          "Deletes a not-yet-started period and moves the member's later periods earlier by its duration; refused with SUBSCRIPTION_STARTED once it has begun and with SUBSCRIPTION_HAS_PAYMENTS while it has non-voided payments",
+          "Moves later periods earlier using a persisted plan, then deletes the target. Repeating DELETE resumes an interrupted plan. Starting a new cancellation returns SUBSCRIPTION_STARTED once the period has begun or SUBSCRIPTION_HAS_PAYMENTS while it has non-voided payments",
         ),
         requestParams: { path: idPathParams },
         responses: protectedResponses({
@@ -932,7 +970,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Change the gyms of a subscription period",
         ...requiredRole(
           "owner | admin | staff (only gyms in scope may be added or removed)",
-          "Replaces the gyms of a current or future period without changing its dates",
+          "Checks scope against the period re-read under the member's subscription lock. Returns SUBSCRIPTION_CANCELLING for a pending cancellation and SUBSCRIPTION_BUSY on lock timeout",
         ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(setSubscriptionGymsRequestSchema),
@@ -944,6 +982,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
           "400": apiErrorResponse,
           "404": apiErrorResponse,
           "409": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },
@@ -993,7 +1032,10 @@ export const openApiDocument: OpenApiDocument = createDocument({
         tags: ["admin"],
         operationId: "setUserGyms",
         summary: "Assign an admin/staff account to gyms",
-        ...requiredRole("owner", "Replaces the account's gym scope"),
+        ...requiredRole(
+          "owner",
+          "Replaces gym scope if the target is still an admin or staff account at the time of the write.",
+        ),
         requestParams: { path: idPathParams },
         requestBody: jsonBody(setUserGymsRequestSchema),
         responses: protectedResponses({
@@ -1191,7 +1233,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Approve account deletion request",
         ...requiredRole(
           "owner",
-          "Atomically claims the pending request and permanently deletes user data",
+          "Claims the member account and starts or retries erasure. Approval is recorded after session, photo, and related data cleanup completes.",
         ),
         requestParams: { path: idPathParams },
         responses: protectedResponses({
@@ -1207,12 +1249,16 @@ export const openApiDocument: OpenApiDocument = createDocument({
         tags: ["admin"],
         operationId: "rejectDeletionRequest",
         summary: "Reject account deletion request",
-        ...requiredRole("owner", "Rejects a pending account deletion request"),
+        ...requiredRole(
+          "owner",
+          "Rejects a pending request before erasure starts, or resumes an interrupted rejection audit.",
+        ),
         requestParams: { path: idPathParams },
         responses: protectedResponses({
           "200": jsonResponse("Request rejected", okSchema),
           "404": apiErrorResponse,
           "409": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },
@@ -1518,7 +1564,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Get my account deletion request",
         ...requiredRole(
           "admin | staff | member",
-          "Returns the latest deletion request status for the signed-in user",
+          "Returns the pending deletion request status if present, or the latest request status.",
         ),
         responses: protectedResponses({
           "200": jsonResponse(
@@ -1538,6 +1584,7 @@ export const openApiDocument: OpenApiDocument = createDocument({
         responses: protectedResponses({
           "200": jsonResponse("Request created", okSchema),
           "409": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
       delete: {
@@ -1546,11 +1593,12 @@ export const openApiDocument: OpenApiDocument = createDocument({
         summary: "Withdraw account deletion request",
         ...requiredRole(
           "admin | staff | member",
-          "Removes the signed-in user's pending deletion request",
+          "Removes the signed-in user's pending deletion request if erasure has not started",
         ),
         responses: protectedResponses({
           "200": jsonResponse("Request withdrawn", okSchema),
           "404": apiErrorResponse,
+          "503": apiErrorResponse,
         }),
       },
     },

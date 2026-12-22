@@ -11,6 +11,7 @@ const codeMessages: Record<ApiErrorCode, WebTranslationKey> = {
   PHONE_ALREADY_EXISTS: "This phone number is already in use.",
   PASSWORD_CHANGE_REQUIRED: "You must change your password before continuing.",
   PAYLOAD_TOO_LARGE: "The photo can be up to 10 MB.",
+  AUTH_BODY_TOO_LARGE: "The authentication request is too large.",
   PROFILE_PHOTO_MISSING: "No photo data was provided.",
   PROFILE_PHOTO_INVALID: "The selected file is not a valid photo.",
   PROFILE_PHOTO_BUSY: "A photo operation is in progress. Please try again.",
@@ -63,7 +64,10 @@ const codeMessages: Record<ApiErrorCode, WebTranslationKey> = {
     "This subscription period has already started and cannot be cancelled.",
   GYM_LOCATION_UNSET:
     "Entry is unavailable because the gym location is not configured. Please contact reception.",
-  DELETION_MEMBER_ONLY: "Only member accounts can create a deletion request.",
+  DELETION_IN_PROGRESS: "Account deletion is already in progress.",
+  DELETION_PENDING:
+    "Resolve the member's deletion request before changing their role.",
+  DELETION_MEMBER_ONLY: "Account deletion applies only to members.",
   DELETION_ALREADY_PENDING: "You already have a pending deletion request.",
   DELETION_NOT_PENDING: "No pending deletion request was found.",
   INVALID_DEVICE_NAME: "Enter a valid device name.",
@@ -71,6 +75,9 @@ const codeMessages: Record<ApiErrorCode, WebTranslationKey> = {
   DEVICE_NOT_FOUND: "The device was not found.",
   PASSWORD_TOO_SHORT: "The new password must be at least 8 characters.",
   CURRENT_PASSWORD_INVALID: "The password is incorrect.",
+  INITIAL_PASSWORD_CHANGE_NOT_REQUIRED:
+    "An initial password change is not required.",
+  PASSWORD_UNCHANGED: "The new password must differ from the current password.",
   SEARCH_QUERY_TOO_SHORT: "Enter at least two characters to search.",
   INVALID_USER_OR_ROLE: "Invalid user or role.",
   SELF_ROLE_CHANGE: "You cannot change your own role.",
@@ -81,6 +88,7 @@ const codeMessages: Record<ApiErrorCode, WebTranslationKey> = {
   MFA_INVALID: "The verification code is invalid or has expired.",
   USER_NOT_FOUND: "The user was not found.",
   INVALID_SUBSCRIPTION: "Select a valid user and subscription plan.",
+  SUBSCRIPTION_CANCELLING: "This subscription period is being cancelled.",
   SUBSCRIPTION_BUSY:
     "A subscription operation is in progress. Please try again.",
   INVALID_USER: "Invalid user.",

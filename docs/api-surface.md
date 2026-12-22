@@ -21,10 +21,10 @@ Sections follow the mount order in `apps/api/src/index.ts`: BetterAuth catch-all
 
 ## Auth Model
 
-- BetterAuth is mounted at `app.all("/api/auth/{*splat}", toNodeHandler(auth))` before `express.json()` at `apps/api/src/index.ts`.
+- BetterAuth is mounted before `express.json()` at `apps/api/src/index.ts` with a 64 KiB body limit.
 - Sessions are cookie-based. The mobile client uses BetterAuth Expo support and sends the Cookie header manually; server-side session lookup reads request headers via `fromNodeHeaders(req.headers)`.
 - Roles are `owner | admin | staff | member` (`packages/shared/src/index.ts`). `owner` is the chain owner and passes every gym scope; `admin` and `staff` are scoped to the gyms in their `gymIds` (always `[]` for `owner` and `member`, even if a stale value is stored). Only the owner assigns roles and gym scope.
-- Protected REST routes use `requireRole(...roles)` (`apps/api/src/core/middleware.ts`). It fetches the BetterAuth session, then re-reads the user from Mongo on every request so role, `gymIds`, `ban` and `mustChangePassword` changes are fresh even when the Redis session cache exists.
+- Protected REST routes use `requireRole(...roles)` (`apps/api/src/core/middleware.ts`). It fetches the BetterAuth session, then re-reads the user from Mongo on every request so role, `gymIds`, `ban` and `mustChangePassword` changes are fresh even when the Redis session cache exists. Sessions created before the internal `sessionsValidAfter` timestamp receive `401 AUTH_REQUIRED`. The initial password change preserves the calling session.
 - Gym-scoped routes (`/api/admin/gyms/:gymId/...`) use `requireGymAccess(...roles)` instead. It performs the same session re-read and role/password gates, then reads `:gymId` from the path: `owner` passes for every existing gym; `admin`/`staff` only for gyms in their re-read `gymIds`. A non-owner gets `403 GYM_OUT_OF_SCOPE` even for an unknown gym (gym ids cannot be probed); only the owner can see `404 GYM_NOT_FOUND`. The gym is never inferred from a header.
 - Member controls (`/api/admin/users/:id/ban|freeze|deletion-request`) add a second scope rule on top of the role check, implemented in `apps/api/src/features/members/memberScope.ts`: a non-owner may act on a member only if at least one gym on any of the member's subscription periods (past ones included) is in the caller's `gymIds`; a member with no periods is owner-only. The failure is `403 GYM_OUT_OF_SCOPE "This member has no subscription at any of your gyms."`. Their audit rows are written once per affected gym.
 - Common `requireRole` / `requireGymAccess` errors: `401 { code: "AUTH_REQUIRED", message: "Authentication required." }`, `403 { code: "FORBIDDEN", message: "You are not authorized to perform this action." }`, `403 { code: "PASSWORD_CHANGE_REQUIRED", message: "You must change your password before continuing." }`. `requireGymAccess` adds `403 GYM_OUT_OF_SCOPE "This gym is outside your scope."` and `404 GYM_NOT_FOUND "Gym not found."`.
@@ -48,13 +48,13 @@ Application errors use `ApiErrorResponse` (`packages/shared/src/index.ts`):
 - `413 PAYLOAD_TOO_LARGE "Photo must be at most 10 MB."` for oversized `/api/me/profile-photo` bodies (`apps/api/src/index.ts`)
 - `500 INTERNAL_ERROR "An unexpected error occurred. Please try again."` for unhandled errors (`apps/api/src/index.ts`)
 
-Clients map on `code`; messages are English text for logs and API consumers. `ApiErrorCode` values from shared types (`packages/shared/src/index.ts`): the gate refusal codes (`GateRejectCode`) `INVALID_QR`, `UNKNOWN_DEVICE`, `DEVICE_OFFLINE`, `NO_ACTIVE_SUBSCRIPTION`, `NOT_ALLOWED_AT_GYM`, `GYM_INACTIVE`, `LOCATION_REQUIRED`, `OUT_OF_RANGE`, `MOCK_LOCATION`, `SHARING_BLOCKED`, `ALREADY_INSIDE`, `ENTRY_COOLDOWN`, `NOT_INSIDE`, `GYM_LOCATION_UNSET`, `RATE_LIMITED`, `BANNED`; plus `AUTH_REQUIRED`, `FORBIDDEN`, `PASSWORD_CHANGE_REQUIRED`, `INTERNAL_ERROR`, `PAYLOAD_TOO_LARGE`, `PROFILE_PHOTO_MISSING`, `PROFILE_PHOTO_INVALID`, `PROFILE_PHOTO_BUSY`, `PROFILE_PHOTO_RATE_LIMITED`, `PROFILE_PHOTO_UNAVAILABLE`, `INVALID_REQUEST`, `DELETION_MEMBER_ONLY`, `DELETION_ALREADY_PENDING`, `DELETION_NOT_PENDING`, `INVALID_DEVICE_NAME`, `DEVICE_NOT_FOUND`, `PASSWORD_TOO_SHORT`, `CURRENT_PASSWORD_INVALID`, `SEARCH_QUERY_TOO_SHORT`, `INVALID_USER_OR_ROLE`, `SELF_ROLE_CHANGE`, `MFA_REQUIRED`, `MFA_LOCKED`, `MFA_INVALID`, `USER_NOT_FOUND`, `INVALID_SUBSCRIPTION`, `SUBSCRIPTION_BUSY`, `INVALID_USER`, `GYM_NAME_REQUIRED`, `GYM_NOT_FOUND`, `INVALID_GYMS`, `SUBSCRIPTION_ENDED`, `SUBSCRIPTION_NOT_FOUND`, `SUBSCRIPTION_STARTED`, `GYM_OUT_OF_SCOPE`, `LAST_OWNER`, `MEMBER_BANNED`, `MEMBER_FROZEN`, `INVALID_LOCATION`, `INVALID_CAPACITY`, `INVALID_AUTO_EXIT`, `INVALID_SHARING_SETTINGS`, `INVALID_REMINDER_SETTINGS`, `INVALID_LEGAL_SETTINGS`, `INVALID_REPORT_RANGE`, `REMINDER_RECENTLY_SENT`, `NO_UPCOMING_RENEWAL`, `DELETION_REQUEST_NOT_FOUND`, `DELETION_REQUEST_RESOLVED`, `DELETION_CLEANUP_FAILED`, `INVALID_PHONE_NUMBER`, `PHONE_ALREADY_EXISTS`, `MEMBER_ONLY`, `INVALID_BAN_REASON`, `NOT_BANNED`, `FREEZE_DISABLED`, `FREEZE_LIMIT_REACHED`, `ALREADY_FROZEN`, `NOT_FROZEN`, `NO_ACTIVE_PERIOD`, `INVALID_FREEZE_SETTINGS`, `INVALID_CURRENCY`, `PACKAGE_NOT_FOUND`, `INVALID_PACKAGE`, `PRICE_OVERRIDE_FORBIDDEN`, `PACKAGE_PRICE_UNSET`, `PACKAGE_INACTIVE`, `REQUEST_ID_CONFLICT`, `INVALID_PAYMENT`, `SUBSCRIPTION_UNPRICED`, `PAYMENT_GYM_NOT_ON_PERIOD`, `PAYMENT_EXCEEDS_BALANCE`, `PAYMENT_NOT_FOUND`, `PAYMENT_ALREADY_VOIDED`, `SUBSCRIPTION_HAS_PAYMENTS`, `INVALID_DAY`.
+Clients map on `code`; messages are English text for logs and API consumers. `ApiErrorCode` values from shared types (`packages/shared/src/index.ts`): the gate refusal codes (`GateRejectCode`) `INVALID_QR`, `UNKNOWN_DEVICE`, `DEVICE_OFFLINE`, `NO_ACTIVE_SUBSCRIPTION`, `NOT_ALLOWED_AT_GYM`, `GYM_INACTIVE`, `LOCATION_REQUIRED`, `OUT_OF_RANGE`, `MOCK_LOCATION`, `SHARING_BLOCKED`, `ALREADY_INSIDE`, `ENTRY_COOLDOWN`, `NOT_INSIDE`, `GYM_LOCATION_UNSET`, `RATE_LIMITED`, `BANNED`; plus `AUTH_REQUIRED`, `FORBIDDEN`, `PASSWORD_CHANGE_REQUIRED`, `INTERNAL_ERROR`, `PAYLOAD_TOO_LARGE`, `PROFILE_PHOTO_MISSING`, `PROFILE_PHOTO_INVALID`, `PROFILE_PHOTO_BUSY`, `PROFILE_PHOTO_RATE_LIMITED`, `PROFILE_PHOTO_UNAVAILABLE`, `INVALID_REQUEST`, `DELETION_MEMBER_ONLY`, `DELETION_ALREADY_PENDING`, `DELETION_NOT_PENDING`, `INVALID_DEVICE_NAME`, `DEVICE_NOT_FOUND`, `PASSWORD_TOO_SHORT`, `CURRENT_PASSWORD_INVALID`, `SEARCH_QUERY_TOO_SHORT`, `INVALID_USER_OR_ROLE`, `SELF_ROLE_CHANGE`, `MFA_REQUIRED`, `MFA_LOCKED`, `MFA_INVALID`, `USER_NOT_FOUND`, `INVALID_SUBSCRIPTION`, `SUBSCRIPTION_BUSY`, `SUBSCRIPTION_CANCELLING`, `INVALID_USER`, `GYM_NAME_REQUIRED`, `GYM_NOT_FOUND`, `INVALID_GYMS`, `SUBSCRIPTION_ENDED`, `SUBSCRIPTION_NOT_FOUND`, `SUBSCRIPTION_STARTED`, `GYM_OUT_OF_SCOPE`, `LAST_OWNER`, `MEMBER_BANNED`, `MEMBER_FROZEN`, `INVALID_LOCATION`, `INVALID_CAPACITY`, `INVALID_AUTO_EXIT`, `INVALID_SHARING_SETTINGS`, `INVALID_REMINDER_SETTINGS`, `INVALID_LEGAL_SETTINGS`, `INVALID_REPORT_RANGE`, `REMINDER_RECENTLY_SENT`, `NO_UPCOMING_RENEWAL`, `DELETION_REQUEST_NOT_FOUND`, `DELETION_REQUEST_RESOLVED`, `DELETION_CLEANUP_FAILED`, `INVALID_PHONE_NUMBER`, `PHONE_ALREADY_EXISTS`, `MEMBER_ONLY`, `INVALID_BAN_REASON`, `NOT_BANNED`, `FREEZE_DISABLED`, `FREEZE_LIMIT_REACHED`, `ALREADY_FROZEN`, `NOT_FROZEN`, `NO_ACTIVE_PERIOD`, `INVALID_FREEZE_SETTINGS`, `INVALID_CURRENCY`, `PACKAGE_NOT_FOUND`, `INVALID_PACKAGE`, `PRICE_OVERRIDE_FORBIDDEN`, `PACKAGE_PRICE_UNSET`, `PACKAGE_INACTIVE`, `REQUEST_ID_CONFLICT`, `INVALID_PAYMENT`, `SUBSCRIPTION_UNPRICED`, `PAYMENT_GYM_NOT_ON_PERIOD`, `PAYMENT_EXCEEDS_BALANCE`, `PAYMENT_NOT_FOUND`, `PAYMENT_ALREADY_VOIDED`, `SUBSCRIPTION_HAS_PAYMENTS`, `INVALID_DAY`.
 
 BetterAuth errors are generated by BetterAuth. Local hooks add `INVALID_PHONE_NUMBER`, `PHONE_ALREADY_EXISTS`, and the message `"Data processing notice and privacy policy consent are required."` during signup (`apps/api/src/auth/auth.ts`). TODO: unverified - exact BetterAuth HTTP error body shape/status mapping is in external library code not present in this workspace.
 
 ## BetterAuth Router (`/api/auth/*`)
 
-Mount source: `apps/api/src/index.ts`. Auth config source: `apps/api/src/auth/auth.ts`.
+Mount source: `apps/api/src/index.ts`. Auth config source: `apps/api/src/auth/auth.ts`. The API returns `413 AUTH_BODY_TOO_LARGE` for bodies over 64 KiB, including chunked requests. The production proxy also enforces 64 KiB and can return `413` directly.
 
 Global BetterAuth rate limit: enabled, Redis secondary storage, default `60` requests per `60` seconds (`apps/api/src/auth/auth.ts`). Custom rules:
 
@@ -145,7 +145,7 @@ Configured BetterAuth features: email/password auth (`apps/api/src/auth/auth.ts`
 
 - Source: emailOTP plugin configured at `apps/api/src/auth/auth.ts`; mounted by `apps/api/src/index.ts`.
 - Auth: public with OTP token/code per plugin. TODO: unverified.
-- Body/success/errors: TODO: unverified - BetterAuth emailOTP contract. Password reset revokes sessions (`apps/api/src/auth/auth.ts`) and also calls `revokeUserSessions()` best-effort (`apps/api/src/auth/auth.ts`).
+- Body/success/errors: TODO: unverified - BetterAuth emailOTP contract. Password reset records a millisecond session cutoff and clears prior sessions from Mongo and Redis before writing the new password.
 - Rate limit: `5/60s`, development `@test.com` bypass.
 - Audit-logged: no.
 
@@ -163,7 +163,7 @@ Configured BetterAuth features: email/password auth (`apps/api/src/auth/auth.ts`
 - Auth: session required by BetterAuth.
 - Body: TODO: unverified - local caller passes `{ code: string }`.
 - Success/errors: TODO: unverified - BetterAuth twoFactor contract.
-- Rate limit: `5/60s` for HTTP route. Note: local `auth.api.verifyTOTP()` calls inside `POST /api/admin/users/:id/role` are additionally protected by a custom Redis lockout after `5` failed attempts in `15` minutes.
+- Rate limit: `5/60s` for HTTP route. Note: local `auth.api.verifyTOTP()` calls inside `POST /api/admin/users/:id/role` are additionally protected by a atomic five-attempt limit per owner in 15 minutes. A successful verification clears the counter.
 - Audit-logged: no.
 
 ### `POST /api/auth/two-factor/verify-otp`
@@ -442,11 +442,11 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 ### `POST /api/admin/initial-password`
 
 - Source: `apps/api/src/features/members/router.ts`
-- Auth: `requireRole("owner", "admin", "staff", "member")`; exempt from `mustChangePassword` gate.
-- Body: `{ currentPassword: string; newPassword: string min 8 }`.
-- Success: `200` JSON `{ ok: true }`; clears `mustChangePassword`.
-- Errors: common `requireRole` except password gate; `400 PASSWORD_TOO_SHORT "New password must be at least 8 characters long."` (any invalid body); `400 CURRENT_PASSWORD_INVALID "Current password is incorrect."`; terminal errors.
-- Rate limit: none locally; underlying `auth.api.changePassword()` is an internal call, not BetterAuth HTTP rate limit.
+- Auth: `requireRole("owner", "admin", "staff", "member")`. Requires `mustChangePassword` to be true.
+- Body: `{ currentPassword: string; newPassword: string min 8 }`. The passwords must differ.
+- Success: `200` JSON `{ ok: true }`. Clears `mustChangePassword` and revokes other sessions from Mongo and Redis. The caller stays signed in.
+- Errors include `400 PASSWORD_TOO_SHORT`, `400 PASSWORD_UNCHANGED`, `400 CURRENT_PASSWORD_INVALID` for a wrong current password, `403 INITIAL_PASSWORD_CHANGE_NOT_REQUIRED`, and `429 RATE_LIMITED`.
+- Rate limit: Five verification attempts per user per 15 minutes, reserved atomically before verification. Success clears the counter.
 - Audit-logged: yes, `initial-password-changed`.
 
 ### `GET /api/admin/users`
@@ -474,10 +474,10 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/members/router.ts`
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId.
-- Body: `{ role: "owner" | "admin" | "staff" | "member"; mfaCode?: string min 1; mfaMethod?: "totp" | "otp" }`. `mfaCode` and `mfaMethod` are required only when the caller has `twoFactorEnabled`. Changing a user to `member` or `owner` clears their `gymIds`; changing to `admin`/`staff` keeps them (assign scope with `PUT /users/:id/gyms`). Every change is serialized by the `og:lock:owner-role` Redis lock.
+- Body: `{ role: "owner" | "admin" | "staff" | "member"; mfaCode?: string min 1; mfaMethod?: "totp" | "otp" }`. `mfaCode` and `mfaMethod` are required only when the caller has `twoFactorEnabled`. Gym scope is preserved between `admin` and `staff`. A transition involving `member` or `owner` clears it. Every change is serialized by the `og:lock:owner-role` Redis lock.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `400 INVALID_USER_OR_ROLE "Invalid user or role."`; `400 SELF_ROLE_CHANGE "You cannot change your own role."`; `403 MFA_REQUIRED "MFA verification is required for this action."`; `429 MFA_LOCKED "Too many invalid code attempts. Try again in 15 minutes."`; `403 MFA_INVALID "The verification code is invalid or has expired."`; `429 RATE_LIMITED "Another role change is in progress. Please retry."` (lock wait timed out); `404 USER_NOT_FOUND "User not found."`; `409 LAST_OWNER "The last owner cannot be demoted."`; `409 MEMBER_BANNED "Unban the member before changing their role."` and `409 MEMBER_FROZEN "End the member's freeze before changing their role."` (a banned or frozen member cannot be promoted); terminal errors.
-- Rate limit: custom MFA failure lockout after `5` failures for `15` minutes per owner; no route-wide request limiter.
+- Errors: common `requireRole`; `400 INVALID_USER_OR_ROLE "Invalid user or role."`; `400 SELF_ROLE_CHANGE "You cannot change your own role."`; `403 MFA_REQUIRED "MFA verification is required for this action."`; `429 MFA_LOCKED "Too many invalid code attempts. Try again in 15 minutes."`; `403 MFA_INVALID "The verification code is invalid or has expired."`; `429 RATE_LIMITED "Another role change is in progress. Please retry."` (lock wait timed out); `404 USER_NOT_FOUND "User not found."`; `409 LAST_OWNER "The last owner cannot be demoted."`; `409 MEMBER_BANNED "Unban the member before changing their role."` and `409 MEMBER_FROZEN "End the member's freeze before changing their role."` (a banned or frozen member cannot be promoted); `409 DELETION_PENDING "Resolve the member's deletion request before changing their role."`; terminal errors.
+- Rate limit: Five MFA verification attempts per owner per 15 minutes. Attempts are reserved atomically before verification and cleared on success.
 - Audit-logged: yes, `role-assigned` (details `{ previousRole, newRole, mfaVerified }`; chain-level, no `gymId`).
 
 ### `PUT /api/admin/users/:id/gyms`
@@ -485,7 +485,7 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/members/router.ts`
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId of an `admin` or `staff` account.
-- Body: `{ gymIds: string[] }` (items 1-64 characters, max 200 items, duplicates removed; may be empty). Replaces the account's whole gym scope.
+- Body: `{ gymIds: string[] }` (items 1-64 characters, max 200 items, duplicates removed; may be empty). Replaces the account's whole gym scope if it still has a scoped role at the time of the write.
 - Success: `200` JSON `{ ok: true }`.
 - Errors: common `requireRole`; `400 INVALID_GYMS "Invalid gym list."` (malformed id or body); `404 GYM_NOT_FOUND "One or more gyms do not exist."`; `404 USER_NOT_FOUND "User not found."`; `400 INVALID_USER_OR_ROLE "Only admin and staff accounts have a gym scope."`; terminal errors.
 - Rate limit: none.
@@ -507,10 +507,10 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/subscriptions/router.ts`
 - Auth: `requireRole("owner", "admin", "staff")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId of a subscription period.
-- Body: strict object `{ gymIds: string[] }` (items 1-64 characters, max 200; must contain at least one gym). Changes which gyms a current or future period covers without touching its dates. A non-owner may only add or remove gyms in their own scope. Newly added gyms must be active and in scope; gyms already on the period are kept even if since deactivated.
+- Body: strict object `{ gymIds: string[] }` (items 1-64 characters, max 200; must contain at least one gym). Changes which gyms a current or future period covers without touching its dates. A non-owner may only add or remove gyms in their own scope. Newly added gyms must be active and in scope; gyms already on the period are kept even if since deactivated. The scope check uses the period re-read under the member’s subscription lock.
 - Success: `200` JSON, the updated `Subscription` (`packages/shared/src/index.ts`, with `sale`, `paidMinor`, `balanceMinor`; `sale` is null when the period has no sale or has no gym in a non-owner caller's scope).
-- Errors: common `requireRole`; `400 INVALID_GYMS "Select at least one active gym."`; `404 SUBSCRIPTION_NOT_FOUND "Subscription not found."`; `409 SUBSCRIPTION_ENDED "This subscription period has already ended."`; `403 GYM_OUT_OF_SCOPE "A selected gym is outside your scope."` (removing or adding a gym outside the caller's scope); `404 GYM_NOT_FOUND "A selected gym does not exist."`; `400 GYM_INACTIVE "A selected gym is inactive."` (added gym); terminal errors.
-- Rate limit: none.
+- Errors: common `requireRole`; `400 INVALID_GYMS "Select at least one active gym."`; `404 SUBSCRIPTION_NOT_FOUND "Subscription not found."`; `404 USER_NOT_FOUND` (the period’s member no longer exists); `409 SUBSCRIPTION_CANCELLING`; `409 SUBSCRIPTION_ENDED "This subscription period has already ended."`; `403 GYM_OUT_OF_SCOPE "A selected gym is outside your scope."` (removing or adding a gym outside the caller's scope); `404 GYM_NOT_FOUND "A selected gym does not exist."`; `400 GYM_INACTIVE "A selected gym is inactive."` (added gym); `503 SUBSCRIPTION_BUSY`; terminal errors.
+- Rate limit: per-user Redis subscription lock as above.
 - Audit-logged: yes, `subscription-gyms-updated`, one row per gym added or removed (target = member id; details `{ subscriptionId, before, after }`).
 
 ### `DELETE /api/admin/subscriptions/:id`
@@ -518,11 +518,11 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/subscriptions/router.ts`
 - Auth: `requireRole("owner", "admin", "staff")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId of a subscription period.
-- Behavior: cancels a period that has not started; the member's later periods move earlier by the cancelled duration so no gap remains. Every gym on the period must be inside the caller's scope.
+- Behavior: cancels a period that has not started; the member's later periods move earlier by the cancelled duration so no gap remains. Every gym on the period must be inside the caller's scope. The server persists final dates before shifting any period and deletes the target after all shifts and audits are written. A repeated DELETE resumes a pending plan, even if its original start time has passed. Creation, freeze processing, entry checks and the hourly sweep also finish pending plans under the lock.
 - Success: `200` JSON, `CancelSubscriptionResponse` (`packages/shared/src/index.ts`): `{ ok: true; shifted: Subscription[] }` (the later periods with their new dates).
 - Errors: common `requireRole`; `404 SUBSCRIPTION_NOT_FOUND "Subscription not found."` (also for a malformed id); `409 SUBSCRIPTION_STARTED "This subscription period has already started and cannot be cancelled."`; `409 SUBSCRIPTION_HAS_PAYMENTS` (the period has non-voided payments: void them first; checked under the lock); `403 GYM_OUT_OF_SCOPE "A gym on this subscription is outside your scope."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: per-user Redis subscription lock as above.
-- Audit-logged: yes, `subscription-cancelled`, one row per gym on the cancelled period (target = member id; details include `subscriptionId`, `startsAt`, `endsAt`, `gymIds`, `shifted`).
+- Audit-logged: yes, `subscription-cancelled`, one row per gym on the cancelled period, with stable IDs across retries (target = member id; details include `subscriptionId`, `startsAt`, `endsAt`, `gymIds`, `shifted`).
 
 ### `GET /api/admin/users/:id/subscriptions`
 
@@ -540,7 +540,7 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Auth: `requireRole("owner", "admin")`; `mustChangePassword` gate applies. A non-owner needs a gym of the period in scope.
 - Body: strict object `{ nextPaymentDue: ISO date | null }` (null clears the promise date). The price and payments are untouched.
 - Success: `200` JSON, the updated `Subscription`.
-- Errors: common `requireRole`; `400 INVALID_SUBSCRIPTION`; `404 SUBSCRIPTION_NOT_FOUND`; `403 GYM_OUT_OF_SCOPE`; `409 SUBSCRIPTION_UNPRICED` (the period has no sale); terminal errors.
+- Errors: common `requireRole`; `400 INVALID_SUBSCRIPTION`; `404 SUBSCRIPTION_NOT_FOUND`; `403 GYM_OUT_OF_SCOPE`; `409 SUBSCRIPTION_CANCELLING`; `409 SUBSCRIPTION_UNPRICED` (the period has no sale); terminal errors.
 - Rate limit: none.
 - Audit-logged: yes, `subscription-sale-updated`, one row per gym on the period (details `{ subscriptionId, before, after }`).
 
@@ -558,11 +558,11 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/payments/router.ts`, `apps/api/src/features/payments/payments.ts`
 - Auth: `requireRole("owner", "admin", "staff")`; `mustChangePassword` gate applies.
 - Body: strict object `{ amountMinor: int >= 1; method: "cash" | "card" | "transfer" | "other"; gymId: string; note?: string (trim, max 200); requestId: string (UUID) }`. `gymId` must be in the caller's scope and on the period's `gymIds`; the period must have a `sale`. The payment takes the sale's currency. Runs under the member's subscription lock; the balance is recomputed from the payments collection inside it.
-- Idempotency: a repeated `requestId` returns the existing payment (`200`); two concurrent requests can never overpay.
+- Idempotency: a repeated `requestId` returns the existing payment (`200`); two concurrent requests can never overpay. A retry also repairs a missing payment audit row using a stable ID.
 - Success: `200` JSON, `PaymentResult` `{ payment: Payment; paidMinor; balanceMinor }`.
-- Errors: common `requireRole`; `400 INVALID_PAYMENT`; `404 SUBSCRIPTION_NOT_FOUND`; `403 GYM_OUT_OF_SCOPE`; `409 SUBSCRIPTION_UNPRICED`; `409 PAYMENT_GYM_NOT_ON_PERIOD`; `409 PAYMENT_EXCEEDS_BALANCE`; `409 REQUEST_ID_CONFLICT` (the id belongs to another period); `503 SUBSCRIPTION_BUSY`; terminal errors.
+- Errors: common `requireRole`; `400 INVALID_PAYMENT`; `404 SUBSCRIPTION_NOT_FOUND`; `403 GYM_OUT_OF_SCOPE`; `409 SUBSCRIPTION_CANCELLING`; `409 SUBSCRIPTION_UNPRICED`; `409 PAYMENT_GYM_NOT_ON_PERIOD`; `409 PAYMENT_EXCEEDS_BALANCE`; `409 REQUEST_ID_CONFLICT` (the id belongs to another period); `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: per-user Redis subscription lock as above.
-- Audit-logged: yes, `payment-recorded` (target = member id; details `{ paymentId, subscriptionId, amountMinor, currency, method, packageName, balanceMinor }`, with the payment's `gymId`); a replay writes no second row.
+- Audit-logged: yes, `payment-recorded` (target = member id; details `{ paymentId, subscriptionId, amountMinor, currency, method, packageName, balanceMinor }`, with the payment's `gymId`); recorded or repaired under the subscription lock.
 
 ### `POST /api/admin/payments/:id/void`
 
@@ -573,7 +573,7 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Success: `200` JSON, `PaymentResult`.
 - Errors: common `requireRole`; `400 INVALID_PAYMENT`; `404 PAYMENT_NOT_FOUND` (also for an erased member); `403 GYM_OUT_OF_SCOPE`; `409 PAYMENT_ALREADY_VOIDED`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: per-user Redis subscription lock as above; `void: null` makes the claim atomic.
-- Audit-logged: yes, `payment-voided` (target = member id; details `{ paymentId, subscriptionId, amountMinor, currency, reason }`, with the payment's `gymId`; the reason is erased from the audit row on account deletion).
+- Audit-logged: yes, `payment-voided` (target = member id; details `{ paymentId, subscriptionId, amountMinor, currency, reason }`, with the payment's `gymId`; the reason is erased from the audit row on account deletion). A repeated void repairs a missing audit with the original void actor and reason before returning `PAYMENT_ALREADY_VOIDED`.
 
 ### `GET /api/admin/packages`
 
@@ -640,7 +640,7 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/deletionRequests/router.ts`
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Query: `cursor?: string`; `limit?: int 1-100, default 50`; `status?: "pending" | "approved" | "rejected"`.
-- Success: `200` JSON, `Page<DeletionRequest>` (`packages/shared/src/index.ts`): `{ items: DeletionRequest[]; nextCursor: string | null }`, newest request first.
+- Success: `200` JSON, `Page<DeletionRequest>` (`packages/shared/src/index.ts`): `{ items: DeletionRequest[]; nextCursor: string | null }`, newest request first. Each row includes `erasureStartedAt: string | null`.
 - Errors: common `requireRole`; `400 INVALID_REQUEST "Invalid list query parameters."`; `400 INVALID_REQUEST "Invalid pagination cursor."`; terminal errors.
 - Rate limit: none.
 - Audit-logged: no.
@@ -650,11 +650,12 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Source: `apps/api/src/features/deletionRequests/router.ts`
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId for deletion request.
-- Behavior: besides the erasure listed in `docs/member-controls.md`, the member's payments are anonymised (`userId`, `note` and `void.reason` become null; amounts, method, gym, date, recorder and package snapshot stay) and the free-text void reason is removed from `payment-voided` audit rows.
+- Approval starts or resumes erasure. A durable account claim closes writes and role changes. The request stays pending with `erasureStartedAt` set until cleanup completes, including reconciliation of outstanding photo uploads. A write with an unknown outcome keeps its registration for five minutes or until the API restarts. An unconfirmed photo upload with no stored object is dropped after one hour.
+- Cleanup removes session and OTP records, requester names, and private gate data. Payments retain financial totals and catalog labels. Member links and free text are cleared, and retained custom labels become “Custom subscription.”
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `503 DELETION_CLEANUP_FAILED "Profile photo could not be deleted from storage. Please try again."`; terminal errors.
+- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `409 DELETION_MEMBER_ONLY "Only member accounts can be deleted."`; `503 SUBSCRIPTION_BUSY`; `503 DELETION_CLEANUP_FAILED "Profile photo could not be deleted from storage. Please try again."`; terminal errors.
 - Rate limit: none.
-- Audit-logged: yes, `account-deletion-approved`.
+- Audit-logged: yes, `account-deletion-approved` once per request, with the request ID as the audit ID. Retries preserve the committed audit actor.
 
 ### `POST /api/admin/deletion-requests/:id/reject`
 
@@ -662,9 +663,9 @@ Source: `apps/api/src/features/reports/router.ts` (`chainReportsRouter`).
 - Auth: `requireRole("owner")`; `mustChangePassword` gate applies.
 - Path params: `id: string` Mongo ObjectId for deletion request.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; terminal errors.
+- Errors: common `requireRole`; `404 DELETION_REQUEST_NOT_FOUND "Deletion request not found."`; `409 DELETION_REQUEST_RESOLVED "Deletion request has already been resolved."`; `409 DELETION_IN_PROGRESS "Account deletion is already in progress."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: none.
-- Audit-logged: yes, `account-deletion-rejected`.
+- Audit-logged: yes, `account-deletion-rejected`. Retry the same endpoint to finish an interrupted audit write.
 
 ## Member Controls Router (`/api/admin/users/:id`)
 
@@ -730,7 +731,7 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 - Path params: `id: string` Mongo ObjectId of a member.
 - Body: strict object `{ reason?: string trim max 500 }` (`CreateMemberDeletionRequest`). Opens a deletion request on the member's behalf; approval stays owner-only (`POST /api/admin/deletion-requests/:id/approve`).
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; target errors above (`INVALID_USER`, `USER_NOT_FOUND`, `MEMBER_ONLY`, `GYM_OUT_OF_SCOPE`); `400 INVALID_REQUEST "Invalid request."`; `409 DELETION_ALREADY_PENDING "This member already has a pending deletion request."`; terminal errors.
+- Errors: common `requireRole`; target errors above (`INVALID_USER`, `USER_NOT_FOUND`, `MEMBER_ONLY`, `GYM_OUT_OF_SCOPE`); `400 INVALID_REQUEST "Invalid request."`; `409 DELETION_ALREADY_PENDING "This member already has a pending deletion request."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: none.
 - Audit-logged: yes, `account-deletion-requested` (details `{ onBehalf: true, reason }`, per gym).
 
@@ -748,6 +749,8 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 - Errors (checks run in this order; the status is `403` unless noted; the clients map on `code`): `400 INVALID_REQUEST "Invalid request."`; `429 RATE_LIMITED "Too many requests. Please wait a moment."`; `INVALID_QR "Invalid QR code. Scan the code on the gate again."`; `UNKNOWN_DEVICE "This gate is no longer registered. Contact reception."` (also when the device has no resolvable gym); then, for **entry** devices only: `BANNED "Your account is banned. Contact reception."`, `GYM_INACTIVE "This gym is currently closed. Contact reception."`, `SHARING_BLOCKED "Unusual activity was detected on your account. Entry is temporarily blocked. Contact reception."`, `MOCK_LOCATION "Mock location detected. Disable location-spoofing apps and try again."` (an exit with a mocked location is not refused, only recorded as a sharing signal), `NO_ACTIVE_SUBSCRIPTION "You do not have an active subscription. Contact gym reception."` and `NOT_ALLOWED_AT_GYM "Your subscription does not include this gym. Contact gym reception."` (both skipped for the owner and for admin/staff at their own gyms), `LOCATION_REQUIRED "Location information is unavailable. Enable location services and try again."`, `OUT_OF_RANGE "You do not appear to be at the gym. Entry is allowed only on site."`, `GYM_LOCATION_UNSET "Entry is unavailable because the gym location is not configured. Contact reception."` (the geofence is mandatory for everyone, owner and staff included), `ALREADY_INSIDE "You are already inside. Use the exit turnstile before entering again."` (strict anti-passback, only while a reachable exit device exists), `ENTRY_COOLDOWN "You have just entered. Please wait a moment before scanning again."` (60 s per member and gym); for **exit** devices only: `NOT_INSIDE "You are not recorded as having entered the gym. Contact reception."` (no inside record and no auto-exit marker); then for both: `429 RATE_LIMITED "Too many requests. Please wait a moment."` (duplicate-scan lock) and `DEVICE_OFFLINE "The gate is offline. Contact reception."`; common `requireRole`; terminal errors. An exit scan is never refused for location, sharing or subscription reasons.
 - Rate limit: per-user `30` gate scans per `60s`; additional per-member open lock TTL `3000ms`.
 - Audit-logged: no `logAudit()` call (a freeze ended by the scan writes `subscription-unfrozen`, per gym). Every scan, allowed or refused (throttled ones included), is written to `entry_events` via `enqueueEntryEvent()`; refusals before the QR is resolved carry no device, gym or distance.
+
+The QR event queue uses a stable event ID for Mongo writes and retries interrupted work at startup. Sharing audits retain the signal type, distance, speed, gym references and counts. Device fingerprints and coordinates are excluded from sharing audits and may appear in the 30-day signal.
 
 ### `GET /api/me/profile`
 
@@ -874,6 +877,7 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 - Source: `apps/api/src/features/me/deletionRequestRouter.ts`
 - Auth: `requireRole("owner", "admin", "staff", "member")`; `mustChangePassword` gate applies.
 - Params/body: none.
+- The pending request takes precedence over newer resolved requests.
 - Success: `200` JSON, `MyDeletionRequest` (`packages/shared/src/index.ts`): `{ status: "none" | "pending" | "rejected"; requestedAt: string | null }`.
 - Errors: common `requireRole`; terminal errors.
 - Rate limit: none.
@@ -885,7 +889,7 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 - Auth: `requireRole("owner", "admin", "staff", "member")`; handler additionally requires `req.user.role === "member"`; `mustChangePassword` gate applies.
 - Params/body: none.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `403 DELETION_MEMBER_ONLY "Only member accounts can create a deletion request."`; `409 DELETION_ALREADY_PENDING "You already have a pending deletion request."`; terminal errors.
+- Errors: common `requireRole`; `403 DELETION_MEMBER_ONLY "Only member accounts can create a deletion request."`; `409 DELETION_ALREADY_PENDING "You already have a pending deletion request."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: none.
 - Audit-logged: yes, `account-deletion-requested`.
 
@@ -893,9 +897,9 @@ Source: `apps/api/src/features/members/controlsRouter.ts` (`memberControlsRouter
 
 - Source: `apps/api/src/features/me/deletionRequestRouter.ts`
 - Auth: `requireRole("owner", "admin", "staff", "member")`; `mustChangePassword` gate applies.
-- Params/body: none.
+- Params/body: none. Withdrawal is available until erasure starts.
 - Success: `200` JSON `{ ok: true }`.
-- Errors: common `requireRole`; `404 DELETION_NOT_PENDING "No pending deletion request was found."`; terminal errors.
+- Errors: common `requireRole`; `404 DELETION_NOT_PENDING "No pending deletion request was found."`; `503 SUBSCRIPTION_BUSY`; terminal errors.
 - Rate limit: none.
 - Audit-logged: yes, `account-deletion-cancelled`.
 

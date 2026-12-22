@@ -63,6 +63,22 @@ describe("resolveInitialAdminPasswordFrom", () => {
     );
   });
 
+  it("requires a private bootstrap credential with development LAN access", () => {
+    const supplied = (value: string | undefined) =>
+      resolveInitialAdminPasswordFrom({
+        nodeEnv: "development",
+        allowDevLan: true,
+        supplied: value,
+      });
+    assert.throws(() => supplied(undefined), /development LAN access/);
+    assert.throws(
+      () => supplied(DEV_INITIAL_ADMIN_PASSWORD),
+      /must not be the development default/,
+    );
+    assert.throws(() => supplied("too-short"), /at least 12 characters/);
+    assert.equal(supplied(OPERATOR_PASSWORD), OPERATOR_PASSWORD);
+  });
+
   it("accepts an operator-supplied production password", () => {
     assert.equal(
       resolveInitialAdminPasswordFrom({

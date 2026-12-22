@@ -125,3 +125,30 @@ creates a `deletion_requests` row with `requestedBy: { id, name }` and
 `DELETION_ALREADY_PENDING` rule as the member route. Approval stays
 owner-only on the existing Data Requests page, which now shows who asked and
 why. Audit: `account-deletion-requested`.
+
+Approval checks that the account is still a member. Pending requests block
+promotion (`DELETION_PENDING`). Once erasure starts, the request stays pending
+with `erasureStartedAt` set until cleanup completes. Owners can retry from Data
+Requests. Rejection returns `DELETION_IN_PROGRESS` and member withdrawal returns
+`DELETION_NOT_PENDING` during cleanup.
+
+Erasure revokes sessions, sweeps the member's photo prefix, deletes the account
+and its membership and health records, and clears its personal data from
+retained financial, entry and audit records. The API writes one approval audit
+row per request and clears the request's email, name and reason when it marks
+the request approved.
+
+The startup repair also strips private fields from already-detached legacy
+entry events. For detached payments it redacts only labels proven to come
+from a custom sale (stored package provenance or the matching sale audit).
+It preserves financial amounts and catalog snapshots. An old detached label
+with neither source of provenance is unchanged: the operator must verify its
+origin before deciding whether to redact it rather than risk removing a
+legitimate historical catalog label.
+
+Replacing a profile photo places the previous public object on a durable
+cleanup list in the same write that activates the replacement. The API retries
+failed storage deletions without requiring another upload. Removing a photo
+also sweeps older objects under that account's photo prefix before returning
+success. An upload whose outcome is unknown does not block removal; the API
+deletes its object in the background once the upload is an hour old.

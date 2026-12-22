@@ -1,10 +1,18 @@
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
 import { Router, type Response } from "express";
 import { z } from "zod";
 import type { Payment, PaymentResult, Subscription } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
-import { logAudit, logAuditPerGym } from "../../core/audit.js";
+import { logAuditPerGym } from "../../core/audit.js";
 import { db, toObjectId } from "../../core/db.js";
-import { authed, requireRole } from "../../core/middleware.js";
+import {
+  accountMutationFor,
+  authed,
+  requireRole,
+} from "../../core/middleware.js";
 import { canAccessGym } from "../gyms/gyms.js";
 import {
   findSubscription,
@@ -15,6 +23,7 @@ import {
   canSeeSale,
   toSubscriptionDtos,
 } from "../subscriptions/subscriptionDto.js";
+import { visibleSubscriptionFilter } from "../subscriptions/subscriptionVisibility.js";
 import { amountMinorSchema } from "./money.js";
 import {
   findPayment,
@@ -25,8 +34,16 @@ import {
   voidPayment,
 } from "./payments.js";
 import { paymentCollection } from "./paymentStore.js";
+import {
+  publishPaymentRecordedAudit,
+  publishPaymentVoidAudit,
+} from "./auditEvents.js";
 
 export const paymentsRouter: Router = Router();
+const mutateSubscription = accountMutationFor(async (req) => {
+  const id = toObjectId(String(req.params.id ?? ""));
+  return id ? ((await findSubscription(id))?.userId ?? null) : null;
+});
 
 const MAX_PAYMENTS_PER_PERIOD = 200;
 
@@ -98,10 +115,19 @@ paymentsRouter.get(
   }),
 );
 
+function sendCancelling(res: Response): void {
+  sendApiError(
+    res,
+    409,
+    "SUBSCRIPTION_CANCELLING",
+    "This subscription period is being cancelled.",
+  );
+}
+
 paymentsRouter.post(
   "/subscriptions/:id/payments",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateSubscription(async (req, res) => {
     const id = toObjectId(String(req.params.id ?? ""));
     const parsed = recordPaymentSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -123,18 +149,31 @@ paymentsRouter.post(
       return;
     }
     try {
-      const result = await recordPayment({
-        subscriptionId: id,
-        amountMinor: parsed.data.amountMinor,
-        method: parsed.data.method,
-        gymId,
-        note: parsed.data.note || null,
-        requestId: parsed.data.requestId,
-        recordedBy: req.user.id,
-      });
+      const result = await recordPayment(
+        {
+          subscriptionId: id,
+          amountMinor: parsed.data.amountMinor,
+          method: parsed.data.method,
+          gymId,
+          note: parsed.data.note || null,
+          requestId: parsed.data.requestId,
+          recordedBy: req.user.id,
+        },
+        db,
+        (payment, standing) =>
+          publishPaymentRecordedAudit(
+            payment,
+            db,
+            payment.recordedBy === req.user.id ? req.user.email : null,
+            standing.balanceMinor,
+          ),
+      );
       switch (result.status) {
         case "not-found":
           sendSubscriptionNotFound(res);
+          return;
+        case "cancelling":
+          sendCancelling(res);
           return;
         case "unpriced":
           sendApiError(
@@ -168,23 +207,6 @@ paymentsRouter.post(
             "The payment is larger than the outstanding balance.",
           );
           return;
-      }
-      if (result.status === "recorded") {
-        await logAudit(
-          req.user,
-          "payment-recorded",
-          result.payment.userId ?? undefined,
-          {
-            paymentId: result.payment._id.toHexString(),
-            subscriptionId: id.toHexString(),
-            amountMinor: result.payment.amountMinor,
-            currency: result.payment.currency,
-            method: result.payment.method,
-            packageName: result.payment.packageName,
-            balanceMinor: result.standing.balanceMinor,
-          },
-          result.payment.gymId,
-        );
       }
       const names = await loadUserNames([result.payment.recordedBy]);
       const body: PaymentResult = {
@@ -232,30 +254,33 @@ paymentsRouter.post(
       );
       return;
     }
+    if (!payment.userId) {
+      sendApiError(res, 404, "PAYMENT_NOT_FOUND", "Payment not found.");
+      return;
+    }
+    const targetId = payment.userId;
     let result: Awaited<ReturnType<typeof voidPayment>>;
     try {
-      result = await voidPayment(
-        id,
-        req.user.id,
-        parsed.data.reason,
-        db,
-        async (voided) => {
-          await logAudit(
-            req.user,
-            "payment-voided",
-            voided.userId ?? undefined,
-            {
-              paymentId: id.toHexString(),
-              subscriptionId: voided.subscriptionId.toHexString(),
-              amountMinor: voided.amountMinor,
-              currency: voided.currency,
-              reason: parsed.data.reason,
-            },
-            voided.gymId,
-          );
-        },
+      result = await withAccountMutation(targetId, () =>
+        voidPayment(
+          id,
+          req.user.id,
+          parsed.data.reason,
+          db,
+          (voided, auditId) =>
+            publishPaymentVoidAudit(
+              voided,
+              auditId,
+              db,
+              voided.void?.by === req.user.id ? req.user.email : null,
+            ),
+        ),
       );
     } catch (error) {
+      if (error instanceof AccountUnavailableError) {
+        sendApiError(res, 404, "PAYMENT_NOT_FOUND", "Payment not found.");
+        return;
+      }
       if (error instanceof SubscriptionLockTimeoutError) {
         sendBusy(res);
         return;
@@ -293,7 +318,7 @@ paymentsRouter.post(
 paymentsRouter.patch(
   "/subscriptions/:id/sale",
   requireRole("owner", "admin"),
-  authed(async (req, res) => {
+  mutateSubscription(async (req, res) => {
     const id = toObjectId(String(req.params.id ?? ""));
     const parsed = updateSaleSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -319,6 +344,10 @@ paymentsRouter.patch(
       );
       return;
     }
+    if (subscription.cancellation) {
+      sendCancelling(res);
+      return;
+    }
     if (!subscription.sale) {
       sendApiError(
         res,
@@ -329,12 +358,13 @@ paymentsRouter.patch(
       return;
     }
     const before = await subscriptionCollection().findOneAndUpdate(
-      { _id: id, sale: { $exists: true } },
+      { _id: id, sale: { $exists: true }, ...visibleSubscriptionFilter },
       { $set: { "sale.nextPaymentDue": parsed.data.nextPaymentDue } },
       { returnDocument: "before" },
     );
     if (!before) {
-      sendSubscriptionNotFound(res);
+      if ((await findSubscription(id))?.cancellation) sendCancelling(res);
+      else sendSubscriptionNotFound(res);
       return;
     }
     const updated = {

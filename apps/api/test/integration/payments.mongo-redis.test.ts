@@ -68,6 +68,7 @@ test(
       { packagesRouter },
       { deletionRequestsRouter },
       { subscriptionsRouter },
+      { userLifecycleLockKey },
     ] = await Promise.all([
       import("../../src/core/db.js"),
       import("../../src/core/redis.js"),
@@ -85,6 +86,7 @@ test(
       import("../../src/features/packages/router.js"),
       import("../../src/features/deletionRequests/router.js"),
       import("../../src/features/subscriptions/router.js"),
+      import("../../src/core/accountLifecycle.js"),
     ]);
 
     const app = express();
@@ -574,6 +576,576 @@ test(
       );
 
       await t.test(
+        "cancellation resumes partial shifts and preserves one audit per gym",
+        async (sub) => {
+          const userId = new ObjectId();
+          await sell(userId, 5_000);
+          const target = await sell(userId, 5_000);
+          const later = [await sell(userId, 5_000), await sell(userId, 5_000)];
+          const subscriptions = subscriptionCollection();
+          const originalBulkWrite = Collection.prototype.bulkWrite;
+          const interruptedShift = sub.mock.method(
+            Collection.prototype,
+            "bulkWrite",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof originalBulkWrite>
+            ) {
+              if (this.collectionName === "subscriptions") {
+                await originalBulkWrite.call(
+                  this,
+                  args[0].slice(0, 1),
+                  args[1],
+                );
+                throw new Error("Injected interruption after the first shift");
+              }
+              return originalBulkWrite.apply(this, args);
+            },
+          );
+          const cancel = () =>
+            cancelScheduledSubscription(target.id, () => true, db, {
+              id: owner.id,
+              email: null,
+            });
+          await assert.rejects(cancel, /interruption after the first shift/);
+          interruptedShift.mock.restore();
+
+          const planned = (await subscriptions.findOne({ _id: target.id }))
+            ?.cancellation;
+          assert.ok(planned);
+          assert.equal(planned.shifts.length, 2);
+          assert.deepEqual(
+            (await subscriptions.findOne({ _id: later[0]!.id }))?.startsAt,
+            target.startsAt,
+          );
+          assert.deepEqual(
+            (await subscriptions.findOne({ _id: later[1]!.id }))?.startsAt,
+            later[1]!.startsAt,
+          );
+          assert.equal((await pay(target.id, 100)).status, "cancelling");
+          const edit = await request<ApiErrorResponse>(
+            owner.cookie,
+            `/subscriptions/${target.id}/gyms`,
+            {
+              gymIds: [gymA.toHexString()],
+            },
+            "PUT",
+          );
+          assert.equal(edit.body.code, "SUBSCRIPTION_CANCELLING");
+
+          const originalDelete = Collection.prototype.deleteOne;
+          const interruptedDelete = sub.mock.method(
+            Collection.prototype,
+            "deleteOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof originalDelete>
+            ) {
+              if (
+                this.collectionName === "subscriptions" &&
+                target.id.equals(args[0]?._id)
+              ) {
+                throw new Error("Injected interruption before final deletion");
+              }
+              return originalDelete.apply(this, args);
+            },
+          );
+          await assert.rejects(cancel, /interruption before final deletion/);
+          interruptedDelete.mock.restore();
+
+          const auditFilter = {
+            action: "subscription-cancelled",
+            "details.subscriptionId": target.id.toHexString(),
+          };
+          const audits = db.collection("audit_logs");
+          assert.equal(await audits.countDocuments(auditFilter), 2);
+          const retried = await request<{
+            shifted: { startsAt: string; endsAt: string }[];
+          }>(owner.cookie, `/subscriptions/${target.id}`, {}, "DELETE");
+          assert.equal(retried.status, 200);
+          assert.deepEqual(
+            retried.body.shifted.map(({ startsAt, endsAt }) => [
+              startsAt,
+              endsAt,
+            ]),
+            planned.shifts.map(({ startsAt, endsAt }) => [
+              startsAt.toISOString(),
+              endsAt.toISOString(),
+            ]),
+          );
+          assert.equal(
+            await subscriptions.countDocuments({ _id: target.id }),
+            0,
+          );
+          const auditIds = await audits.distinct("_id", auditFilter);
+          assert.deepEqual(
+            auditIds.map(String).sort(),
+            planned.auditRows.map(({ id }) => String(id)).sort(),
+          );
+        },
+      );
+
+      await t.test(
+        "gym edits check the period again after waiting for the subscription lock",
+        async (sub) => {
+          const staff = await signIn("staff", [gymA.toHexString()]);
+          const userId = new ObjectId();
+          const period = await sell(userId, 5_000, { gymIds: [gymA] });
+          const key = subscriptionUserLockKey(userId.toHexString());
+          const waiting = signal();
+          const originalSet = redis.set;
+          sub.mock.method(
+            redis,
+            "set",
+            async (...args: Parameters<typeof originalSet>) => {
+              const result = await originalSet.apply(redis, args);
+              if (args[0] === key && result === null) waiting.resolve();
+              return result;
+            },
+          );
+          let edit:
+            Promise<{ status: number; body: ApiErrorResponse }> | undefined;
+          await withRedisLock(
+            key,
+            USER_LOCK_LEASE_MS,
+            USER_LOCK_WAIT_MS,
+            async () => {
+              edit = request<ApiErrorResponse>(
+                staff.cookie,
+                `/subscriptions/${period.id}/gyms`,
+                {
+                  gymIds: [gymA.toHexString()],
+                },
+                "PUT",
+              );
+              assert.equal(
+                await Promise.race([
+                  waiting.promise.then(() => "waiting"),
+                  edit.then(() => "finished"),
+                ]),
+                "waiting",
+              );
+              await subscriptionCollection().updateOne(
+                { _id: period.id },
+                { $set: { gymIds: [gymA, gymB] } },
+              );
+            },
+          );
+          const result = await edit;
+          assert.equal(result?.status, 403);
+          assert.equal(result?.body.code, "GYM_OUT_OF_SCOPE");
+          assert.deepEqual(
+            (await subscriptionCollection().findOne({ _id: period.id }))
+              ?.gymIds,
+            [gymA, gymB],
+          );
+        },
+      );
+
+      await t.test(
+        "pending cancellations do not accrue reported debt or send stale renewal dates",
+        async (sub) => {
+          const { findRenewalTarget, sendRenewalReminder } =
+            await import("../../src/features/reports/renewals.js");
+          const user = new ObjectId();
+          const gym = new ObjectId();
+          const previous = await sell(user, 2_000, { gymIds: [gym] });
+          const cancelled = await sell(user, 3_000, { gymIds: [gym] });
+          await subscriptionCollection().updateOne(
+            { _id: cancelled.id },
+            {
+              $set: {
+                cancellation: { actorId: owner.id, auditRows: [], shifts: [] },
+              },
+            },
+          );
+          const gymId = gym.toHexString();
+          const debtors = await listDebtors({ gymId, limit: 20 });
+          assert.deepEqual(
+            debtors.items.map(({ subscriptionId }) => subscriptionId),
+            [previous.id.toHexString()],
+          );
+          const target = await findRenewalTarget(user, gymId);
+          assert.ok(target?.subscriptionId.equals(previous.id));
+
+          // No test can reach the mail transport, even if the guard regresses.
+          const insert = Collection.prototype.insertOne;
+          const preventReminder = sub.mock.method(
+            Collection.prototype,
+            "insertOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof insert>
+            ) {
+              if (this.collectionName === "renewal_reminders") {
+                throw new Error(
+                  "Reminder dispatch reached for an unsettled member",
+                );
+              }
+              return insert.apply(this, args);
+            },
+          );
+          try {
+            for (const subscriptionId of [previous.id, cancelled.id]) {
+              assert.equal(
+                (
+                  await sendRenewalReminder(
+                    {
+                      userId: user,
+                      subscriptionId,
+                      gymId,
+                      gymName: "Test gym",
+                      thresholdDays: null,
+                      automatic: false,
+                      sentBy: owner.id,
+                      now: new Date(),
+                    },
+                    db,
+                  )
+                ).status,
+                "timeline-pending",
+              );
+            }
+          } finally {
+            preventReminder.mock.restore();
+          }
+        },
+      );
+
+      await t.test(
+        "cancelling a legacy custom sale preserves proven provenance before dropping the period",
+        async () => {
+          const user = new ObjectId();
+          await sell(user, 2_000);
+          const target = await sell(user, 3_000);
+          const label = "Legacy private label";
+          await subscriptionCollection().updateOne(
+            { _id: target.id },
+            {
+              $unset: { saleAuditPending: "" },
+              $set: { "sale.packageName": label },
+            },
+          );
+          const userId = user.toHexString();
+          const payment = await paymentCollection().insertOne({
+            subscriptionId: target.id,
+            userId,
+            gymId: gymA.toHexString(),
+            amountMinor: 300,
+            currency: "TRY",
+            method: "cash",
+            paidAt: new Date(),
+            note: null,
+            recordedBy: owner.id,
+            packageName: label,
+            requestId: randomUUID(),
+            void: { at: new Date(), by: owner.id, reason: "Voided in test" },
+          });
+          const audit = await db.collection("audit_logs").insertOne({
+            action: "payment-recorded",
+            targetId: userId,
+            details: {
+              subscriptionId: target.id.toHexString(),
+              packageName: label,
+            },
+          });
+          assert.equal(
+            (await cancelScheduledSubscription(target.id, () => true, db))
+              .status,
+            "cancelled",
+          );
+          assert.equal(
+            await subscriptionCollection().countDocuments({ _id: target.id }),
+            0,
+          );
+          const saved = await paymentCollection().findOne({
+            _id: payment.insertedId,
+          });
+          assert.equal(saved?.packageId, null);
+          const auditRow = await db
+            .collection("audit_logs")
+            .findOne({ _id: audit.insertedId });
+          assert.equal(auditRow?.details.custom, true);
+          assert.equal(await anonymisePaymentsForUser(userId, db), 1);
+          const erased = await paymentCollection().findOne({
+            _id: payment.insertedId,
+          });
+          assert.equal(erased?.packageName, "Custom subscription");
+          assert.equal(erased?.amountMinor, 300);
+        },
+      );
+
+      await t.test(
+        "billing audit recovery needs no client retry and keeps the original operation times",
+        async (sub) => {
+          const { reconcilePendingBillingAudits } =
+            await import("../../src/features/payments/auditRecovery.js");
+          await db
+            .collection("gyms")
+            .insertOne({ _id: gymB, name: "Second test gym", active: true });
+          const user = new ObjectId();
+          await sell(user, 2_000); // setup account using the ordinary fixture
+          const auditCollection = db.collection("audit_logs");
+          const update = Collection.prototype.updateOne;
+          const unavailable = sub.mock.method(
+            Collection.prototype,
+            "updateOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof update>
+            ) {
+              const event = (
+                args[1] as {
+                  $setOnInsert?: { action?: string; gymId?: string };
+                }
+              ).$setOnInsert;
+              if (
+                this.collectionName === "audit_logs" &&
+                (event?.action === "payment-recorded" ||
+                  event?.action === "payment-voided" ||
+                  (event?.action === "subscription-created" &&
+                    event.gymId === gymB.toHexString()))
+              ) {
+                throw new Error("Billing audit temporarily unavailable");
+              }
+              return update.apply(this, args);
+            },
+          );
+          const post = async (path: string, body: unknown) => {
+            const response = await fetch(base + path, {
+              method: "POST",
+              headers: {
+                cookie: owner.cookie,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(body),
+            });
+            await response.text();
+            return response.status;
+          };
+          const saleRequestId = randomUUID();
+          const paymentRequestId = randomUUID();
+          try {
+            assert.equal(
+              await post("/subscriptions", {
+                userId: user.toHexString(),
+                gymIds: [gymA.toHexString(), gymB.toHexString()],
+                requestId: saleRequestId,
+                custom: { days: 7, priceMinor: 5_000 },
+                expectedCurrency: "TRY",
+                expectedDuration: { unit: "day", value: 7 },
+              }),
+              500,
+            );
+            const period = await subscriptionCollection().findOne({
+              requestId: saleRequestId,
+            });
+            assert.ok(period?.saleAuditPending);
+            const path =
+              "/subscriptions/" + period._id.toHexString() + "/payments";
+            assert.equal(
+              await post(path, {
+                amountMinor: 1_000,
+                method: "cash",
+                gymId: gymA.toHexString(),
+                requestId: paymentRequestId,
+              }),
+              500,
+            );
+            const payment = await paymentCollection().findOne({
+              requestId: paymentRequestId,
+            });
+            assert.ok(payment?.paymentAuditPending);
+            assert.equal(
+              await post("/payments/" + payment._id.toHexString() + "/void", {
+                reason: "Original void reason",
+              }),
+              500,
+            );
+            const voided = await paymentCollection().findOne({
+              _id: payment._id,
+            });
+            assert.ok(voided?.void?.auditPending);
+
+            // The operational dates may move before the missing audit is recovered.
+            await subscriptionCollection().updateOne(
+              { _id: period._id },
+              { $set: { endsAt: new Date(period.endsAt.getTime() + DAY) } },
+            );
+            await auditCollection
+              .countDocuments({
+                action: "subscription-created",
+                "details.subscriptionId": period._id.toHexString(),
+              })
+              .then((count) => assert.equal(count, 1));
+            unavailable.mock.restore();
+            await reconcilePendingBillingAudits(db);
+            await reconcilePendingBillingAudits(db);
+
+            const saleAudits = await auditCollection
+              .find({
+                action: "subscription-created",
+                "details.subscriptionId": period._id.toHexString(),
+              })
+              .toArray();
+            assert.deepEqual(
+              saleAudits.map((row) => row.gymId).sort(),
+              [gymA.toHexString(), gymB.toHexString()].sort(),
+            );
+            for (const row of saleAudits) {
+              assert.deepEqual(row.at, period.createdAt);
+              assert.equal(row.details.endsAt, period.endsAt.toISOString());
+              assert.equal(row.actorId, owner.id);
+            }
+            const paymentAudits = await auditCollection
+              .find({
+                "details.paymentId": payment._id.toHexString(),
+              })
+              .toArray();
+            assert.equal(paymentAudits.length, 2);
+            const recordedAudit = paymentAudits.find(
+              (row) => row.action === "payment-recorded",
+            );
+            const voidAudit = paymentAudits.find(
+              (row) => row.action === "payment-voided",
+            );
+            assert.deepEqual(recordedAudit?.at, payment.paidAt);
+            assert.equal(recordedAudit?.details.balanceMinor, 4_000);
+            assert.deepEqual(voidAudit?.at, voided.void.at);
+            assert.equal(voidAudit?.details.reason, "Original void reason");
+            assert.equal(voidAudit?.actorEmail, null);
+            assert.equal(
+              (await paymentCollection().findOne({ _id: payment._id }))
+                ?.paymentAuditPending,
+              undefined,
+            );
+            assert.equal(
+              (await paymentCollection().findOne({ _id: payment._id }))?.void
+                ?.auditPending,
+              undefined,
+            );
+            assert.equal(
+              (await subscriptionCollection().findOne({ _id: period._id }))
+                ?.saleAuditPending,
+              undefined,
+            );
+          } finally {
+            unavailable.mock.restore();
+          }
+        },
+      );
+
+      await t.test(
+        "payment and void retries repair missing audits without duplicates",
+        async (sub) => {
+          const period = await sell(new ObjectId(), 5_000);
+          const auditors = db.collection("audit_logs");
+          const originalUpdate = Collection.prototype.updateOne;
+          let unavailable = "payment-recorded";
+          sub.mock.method(
+            Collection.prototype,
+            "updateOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof originalUpdate>
+            ) {
+              const update = args[1] as { $setOnInsert?: { action?: string } };
+              if (
+                this.collectionName === "audit_logs" &&
+                update.$setOnInsert?.action === unavailable
+              ) {
+                throw new Error("Injected audit write outage");
+              }
+              return originalUpdate.apply(this, args);
+            },
+          );
+          const post = (path: string, body: unknown) =>
+            fetch(base + path, {
+              method: "POST",
+              headers: {
+                cookie: owner.cookie,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(body),
+            });
+          const path = `/subscriptions/${period.id}/payments`;
+          const body = {
+            amountMinor: 1_000,
+            method: "cash",
+            gymId: gymA.toHexString(),
+            requestId: randomUUID(),
+          };
+          const failed = await post(path, body);
+          assert.equal(failed.status, 500);
+          await failed.text();
+          const payment = await paymentCollection().findOne({
+            requestId: body.requestId,
+          });
+          assert.ok(payment);
+          assert.equal(await auditors.countDocuments({ _id: payment._id }), 0);
+
+          unavailable = "";
+          assert.equal(
+            (await request<PaymentResult>(owner.cookie, path, body)).status,
+            200,
+          );
+          assert.equal(
+            (await request<PaymentResult>(owner.cookie, path, body)).status,
+            200,
+          );
+          const filter = { "details.paymentId": payment._id.toHexString() };
+          assert.equal(
+            await auditors.countDocuments({
+              action: "payment-recorded",
+              ...filter,
+            }),
+            1,
+          );
+          assert.equal(
+            (await auditors.findOne({ _id: payment._id }))?.details
+              .balanceMinor,
+            4_000,
+          );
+
+          unavailable = "payment-voided";
+          const voidPath = `/payments/${payment._id}/void`;
+          const failedVoid = await post(voidPath, {
+            reason: "Original void reason",
+          });
+          assert.equal(failedVoid.status, 500);
+          await failedVoid.text();
+          assert.equal(
+            await auditors.countDocuments({
+              action: "payment-voided",
+              ...filter,
+            }),
+            0,
+          );
+          unavailable = "";
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const result = await request<ApiErrorResponse>(
+              owner.cookie,
+              voidPath,
+              { reason: "Different retry reason" },
+            );
+            assert.equal(result.body.code, "PAYMENT_ALREADY_VOIDED");
+          }
+          assert.equal(
+            await auditors.countDocuments({
+              action: "payment-voided",
+              ...filter,
+            }),
+            1,
+          );
+          assert.equal(
+            (await auditors.findOne({ action: "payment-voided", ...filter }))
+              ?.details.reason,
+            "Original void reason",
+          );
+        },
+      );
+
+      await t.test(
         "void rechecks erasure after waiting for the member lock",
         async (t) => {
           const userId = new ObjectId();
@@ -653,26 +1225,29 @@ test(
             .insertOne({ userId, status: "pending", requestedAt: new Date() });
           const auditing = signal();
           const releaseAudit = signal();
-          const originalInsert = Collection.prototype.insertOne;
+          const originalUpdate = Collection.prototype.updateOne;
           t.mock.method(
             Collection.prototype,
-            "insertOne",
+            "updateOne",
             async function (
               this: Collection,
-              ...args: Parameters<typeof originalInsert>
+              ...args: Parameters<typeof originalUpdate>
             ) {
+              const update = args[1] as {
+                $setOnInsert?: { action?: string; targetId?: string };
+              };
               if (
                 this.collectionName === "audit_logs" &&
-                args[0].action === "payment-voided" &&
-                args[0].targetId === userId.toHexString()
+                update.$setOnInsert?.action === "payment-voided" &&
+                update.$setOnInsert.targetId === userId.toHexString()
               ) {
                 auditing.resolve();
                 await releaseAudit.promise;
               }
-              return originalInsert.apply(this, args);
+              return originalUpdate.apply(this, args);
             },
           );
-          const key = subscriptionUserLockKey(userId.toHexString());
+          const key = userLifecycleLockKey(userId.toHexString());
           const attempted = signal();
           const originalSet = redis.set;
           t.mock.method(
@@ -973,7 +1548,8 @@ test(
             assert.equal(payment.userId, null);
             assert.equal(payment.note, null);
             assert.equal(payment.recordedBy, "staff-9");
-            assert.equal(payment.packageName, "Test package");
+            // Custom package names are free text and can identify the member.
+            assert.equal(payment.packageName, "Custom subscription");
             assert.equal(payment.gymId, anonGym);
             assert.equal(payment.currency, "TRY");
           }
@@ -1002,6 +1578,31 @@ test(
           );
           // Running it again changes nothing.
           assert.equal(await anonymisePaymentsForUser(user.toHexString()), 0);
+        },
+      );
+
+      await t.test(
+        "account deletion keeps the catalog package name on payments",
+        async () => {
+          const user = new ObjectId();
+          const period = await sell(user, 10_000);
+          await subscriptionCollection().updateOne(
+            { _id: new ObjectId(period.id) },
+            {
+              $set: {
+                "sale.packageId": new ObjectId(),
+                "sale.packageName": "Catalog package",
+              },
+            },
+          );
+          const paid = await pay(period.id, 1_000);
+          assert.equal(paid.status, "recorded");
+          assert.equal(await anonymisePaymentsForUser(user.toHexString()), 1);
+          const row = await paymentCollection().findOne({
+            subscriptionId: new ObjectId(period.id),
+          });
+          assert.equal(row?.userId, null);
+          assert.equal(row?.packageName, "Catalog package");
         },
       );
 

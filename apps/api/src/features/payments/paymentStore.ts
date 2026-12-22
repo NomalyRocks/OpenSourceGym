@@ -2,6 +2,8 @@ import type { Db, ObjectId } from "mongodb";
 import type { CurrencyCode, PaymentMethod } from "@opengym/shared";
 import { db } from "../../core/db.js";
 
+export const REDACTED_CUSTOM_SALE_LABEL = "Custom subscription";
+
 /**
  * Payment rows are append-only: never deleted or edited, only voided. Kept free
  * of subscription imports so the subscription module can read it (cancel guard)
@@ -22,15 +24,60 @@ export interface PaymentFields {
   recordedBy: string;
   /** Package name snapshot; survives deletion of the period */
   packageName: string;
+  /** Null for a custom sale; omitted on older payment rows. */
+  packageId?: ObjectId | null;
   /** Client UUID, unique */
   requestId: string;
-  void: { at: Date; by: string; reason: string | null } | null;
+  /** Snapshot for repairing the original audit. Absent on legacy rows. */
+  balanceMinorAfter?: number;
+  /** Atomic with the ledger insert; removed only after publishing its audit. */
+  paymentAuditPending?: true;
+  void: {
+    at: Date;
+    by: string;
+    reason: string | null;
+    auditId?: ObjectId;
+    auditPending?: true;
+  } | null;
 }
 
 export type PaymentDocument = PaymentFields & { _id: ObjectId };
 
 export function paymentCollection(database: Db = db) {
   return database.collection<PaymentFields>("payments");
+}
+
+/**
+ * Older payments did not snapshot catalog provenance. Keep it on the finance
+ * record and its audit before a cancellation discards the source subscription.
+ */
+export async function preservePaymentSaleProvenance(
+  subscriptionId: ObjectId,
+  userId: string,
+  packageId: ObjectId | null,
+  assertOwned: () => Promise<void>,
+  database: Db = db,
+): Promise<void> {
+  await assertOwned();
+  await paymentCollection(database).updateMany(
+    { subscriptionId, userId, packageId: { $exists: false } },
+    { $set: { packageId } },
+  );
+  await assertOwned();
+  await database.collection("audit_logs").updateMany(
+    {
+      action: "payment-recorded",
+      targetId: userId,
+      "details.subscriptionId": subscriptionId.toHexString(),
+      "details.packageId": { $exists: false },
+    },
+    {
+      $set: {
+        "details.packageId": packageId?.toHexString() ?? null,
+        "details.custom": packageId === null,
+      },
+    },
+  );
 }
 
 /** Non-voided payments of one period exist (cancel is refused while they do). */

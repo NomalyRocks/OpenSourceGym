@@ -1,16 +1,20 @@
 import { createServer } from "node:http";
 import express from "express";
-import { toNodeHandler } from "better-auth/node";
 import type {
   HealthResponse,
   ReadinessCheck,
   ReadinessResponse,
 } from "@opengym/shared";
 import { env } from "./core/env.js";
+import { clearAbandonedAccountOperations } from "./core/accountLifecycle.js";
 import { connectRedis, redis } from "./core/redis.js";
 import { db, mongoClient } from "./core/db.js";
 import { auth } from "./auth/auth.js";
-import { seedInitialAdmin } from "./auth/seed.js";
+import {
+  seedInitialAdmin,
+  warnIfUsingDefaultAdminPassword,
+} from "./auth/seed.js";
+import { boundedAuthHandler } from "./auth/http.js";
 import { ensureIndexes } from "./core/indexes.js";
 import { adminRouter } from "./features/admin/router.js";
 import { meRouter } from "./features/me/router.js";
@@ -38,8 +42,19 @@ import { renameLegacyConsentFields } from "./repairs/consentFieldRename.js";
 import { getLegalConfig } from "./features/settings/legal.js";
 import { backfillLegacyUserPhones } from "./repairs/phoneBackfill.js";
 import { repairLegacySubscriptionOverlaps } from "./features/subscriptions/subscriptions.js";
-import { assertProductionProfilePhotoConfig } from "./features/profilePhoto/profilePhoto.js";
+import {
+  assertProductionProfilePhotoConfig,
+  startProfilePhotoCleanupReaper,
+  type ProfilePhotoCleanupReaper,
+} from "./features/profilePhoto/profilePhoto.js";
+import {
+  startBillingAuditReconciler,
+  type BillingAuditReconciler,
+} from "./features/payments/auditRecovery.js";
+import { redactLegacyDetachedData } from "./repairs/redactLegacyDetachedData.js";
 import { sendApiError } from "./core/apiError.js";
+import { resumeLegacyAccountDeletions } from "./repairs/resumeLegacyAccountDeletions.js";
+import { redactSharingAuditDevices } from "./repairs/redactSharingAuditDevices.js";
 import { seedLegacyMonthPackages } from "./repairs/seedLegacyPackages.js";
 import { openApiRouter } from "./openapi/router.js";
 
@@ -47,7 +62,7 @@ const app = express();
 if (env.trustProxy > 0) app.set("trust proxy", env.trustProxy);
 
 // BetterAuth parses its own body; it must be mounted BEFORE express.json()
-app.all("/api/auth/{*splat}", toNodeHandler(auth));
+app.all(["/api/auth", "/api/auth/{*splat}"], boundedAuthHandler(auth.handler));
 
 app.use(express.json());
 
@@ -143,7 +158,7 @@ app.use(
     const parserErrorType = bodyParserErrorType(error);
     if (
       parserErrorType === "entity.too.large" &&
-      req.originalUrl.startsWith("/api/me/profile-photo")
+      req.path.startsWith("/api/me/profile-photo")
     ) {
       sendApiError(
         res,
@@ -158,10 +173,10 @@ app.use(
     // on `error.body` and in their message, so only the type is logged.
     if (parserErrorType) {
       console.error(
-        `request error: ${req.method} ${req.originalUrl} (${parserErrorType})`,
+        `request error: ${req.method} ${req.path} (${parserErrorType})`,
       );
     } else {
-      console.error(`request error: ${req.method} ${req.originalUrl}`, error);
+      console.error(`request error: ${req.method} ${req.path}`, error);
     }
 
     // Once response streaming starts, the body cannot change; let Express close it
@@ -188,23 +203,32 @@ let entryEventConsumer: EntryEventConsumer | null = null;
 let reminderScheduler: RenewalReminderScheduler | null = null;
 let occupancyReaper: OccupancyReaper | null = null;
 let freezeReaper: FreezeReaper | null = null;
+let billingAuditReconciler: BillingAuditReconciler | null = null;
+let profilePhotoCleanupReaper: ProfilePhotoCleanupReaper | null = null;
 
 async function main() {
   assertProductionProfilePhotoConfig();
   await mongoClient.connect();
+  await clearAbandonedAccountOperations();
   await backfillLegacyUserPhones();
   await renameLegacyConsentFields();
   await ensureIndexes();
+  await redactSharingAuditDevices();
+  await resumeLegacyAccountDeletions();
+  await redactLegacyDetachedData();
   await seedLegacyMonthPackages();
   await connectRedis();
   await repairLegacySubscriptionOverlaps();
   await seedInitialAdmin();
+  await warnIfUsingDefaultAdminPassword();
   attachDeviceGateway(server);
   entryEventConsumer = await startEntryEventConsumer();
   reminderScheduler = startRenewalReminderScheduler();
   occupancyReaper = startOccupancyReaper();
   freezeReaper = startFreezeReaper();
-  server.listen(env.port, () => {
+  billingAuditReconciler = startBillingAuditReconciler();
+  profilePhotoCleanupReaper = startProfilePhotoCleanupReaper();
+  server.listen(env.port, env.host, () => {
     console.log(`opengym-api listening on :${env.port}`);
   });
 }
@@ -252,6 +276,14 @@ async function shutdown(signal: string): Promise<void> {
   );
   await step("turnstile event consumer", 5000, () =>
     entryEventConsumer ? entryEventConsumer.stop() : Promise.resolve(),
+  );
+  await step("billing audit reconciler", 5000, () =>
+    billingAuditReconciler ? billingAuditReconciler.stop() : Promise.resolve(),
+  );
+  await step("profile photo cleanup reaper", 5000, () =>
+    profilePhotoCleanupReaper
+      ? profilePhotoCleanupReaper.stop()
+      : Promise.resolve(),
   );
   await step("redis", 3000, () => redis.quit().then(() => undefined));
   try {

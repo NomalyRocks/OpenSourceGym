@@ -47,9 +47,18 @@ export interface UserDocument {
   /** Gym scope of admin/staff accounts (hex ObjectId strings); empty for owner and member */
   gymIds?: string[];
   mustChangePassword?: boolean;
+  sessionsValidAfter?: Date;
+  sessionsValidAfterSessionId?: string;
   twoFactorEnabled?: boolean;
+  /** Write registrations and the durable account erasure claim (accountLifecycle.ts). */
+  lifecycleOperation?: string;
+  lifecycleOperationAt?: Date;
+  lifecycleEventWrites?: string[];
+  erasureRequestId?: ObjectId;
   profilePhotoKey?: string;
   profilePhotoUpdatedAt?: Date;
+  /** Retired public objects awaiting acknowledged deletion from storage. */
+  profilePhotoCleanupKeys?: string[];
   createdAt?: Date;
   /** Member-provided age, height, and weight for mobile calorie calculator defaults */
   age?: number;

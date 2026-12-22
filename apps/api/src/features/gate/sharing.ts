@@ -10,6 +10,7 @@ import {
 import { redis } from "../../core/redis.js";
 import { logAudit } from "../../core/audit.js";
 import { revokeUserSessions } from "../../auth/sessions.js";
+import { withAccountMutation } from "../../core/accountLifecycle.js";
 
 // Phase 6—account-sharing detection defaults (overridable by settings.sharing).
 // This module MUST NOT import anything beyond sharing.ts, sessions.ts, audit.ts,
@@ -42,19 +43,20 @@ export async function isQrBlocked(userId: string): Promise<boolean> {
   return (await redis.exists(QR_BLOCK_KEY(userId))) === 1;
 }
 
-// audit_logs are retained indefinitely (sharing_signals have a 30-day TTL)—
-// sensitive fields such as location go only to the TTL signal record, not audit
-const AUDIT_OMIT_META_KEYS = new Set(["lat", "lng"]);
-
-function redactMetaForAudit(
+// The long-lived audit keeps only these typed measurements and gym references.
+function sharingAuditDetails(
   meta?: Record<string, unknown>,
 ): Record<string, unknown> {
-  if (!meta) return {};
-  const redacted: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(meta)) {
-    if (!AUDIT_OMIT_META_KEYS.has(key)) redacted[key] = value;
+  const details: Record<string, unknown> = {};
+  for (const key of ["distanceM", "speedKmh", "distinctFingerprints"]) {
+    if (typeof meta?.[key] === "number") details[key] = meta[key];
   }
-  return redacted;
+  for (const key of ["fromGymId", "toGymId"]) {
+    if (typeof meta?.[key] === "string" && toObjectId(meta[key])) {
+      details[key] = meta[key];
+    }
+  }
+  return details;
 }
 
 // Records a suspected account-sharing signal; detection signals must never fail
@@ -79,7 +81,7 @@ export async function recordSharingSignal(
       actor.id,
       {
         kind,
-        ...redactMetaForAudit(meta),
+        ...sharingAuditDetails(meta),
       },
       gymId,
     );
@@ -101,7 +103,7 @@ export async function recordSharingSignal(
       // block for the FIRST TIME (NX succeeded); otherwise every new signal in
       // the same window would trigger it repeatedly
       if (acquired === "OK") {
-        await revokeUserSessions(actor.id);
+        await withAccountMutation(actor.id, () => revokeUserSessions(actor.id));
         await logAudit(
           actor,
           "account-sharing-blocked",

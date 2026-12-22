@@ -9,6 +9,10 @@ const codeMessages = {
   INTERNAL_ERROR: "An unexpected error occurred. Please try again.",
   PASSWORD_CHANGE_REQUIRED: "You must change your password before continuing.",
   PAYLOAD_TOO_LARGE: "The photo can be up to 10 MB.",
+  AUTH_BODY_TOO_LARGE: "The authentication request is too large.",
+  INITIAL_PASSWORD_CHANGE_NOT_REQUIRED:
+    "An initial password change is not required.",
+  PASSWORD_UNCHANGED: "The new password must differ from the current password.",
   PROFILE_PHOTO_MISSING: "No photo data was provided.",
   PROFILE_PHOTO_INVALID: "The selected file is not a valid photo.",
   PROFILE_PHOTO_BUSY: "A photo operation is in progress. Please try again.",
@@ -50,13 +54,17 @@ const codeMessages = {
   NOT_FROZEN: "Your membership is not frozen.",
   NO_ACTIVE_PERIOD:
     "You need a running membership period to freeze your membership.",
+  SUBSCRIPTION_CANCELLING: "This subscription period is being cancelled.",
   SUBSCRIPTION_BUSY:
     "Your membership is being updated. Please try again in a moment.",
   BANNED: "Your membership is banned. Please contact reception.",
   MEMBER_BANNED: "Unban the member before changing their role.",
   MEMBER_FROZEN: "End the member's freeze before changing their role.",
   LOCAL_FILE_READ_FAILED: "The selected photo could not be read.",
-  DELETION_MEMBER_ONLY: "Only member accounts can create a deletion request.",
+  DELETION_IN_PROGRESS: "Account deletion is already in progress.",
+  DELETION_PENDING:
+    "Resolve the member's deletion request before changing their role.",
+  DELETION_MEMBER_ONLY: "Account deletion applies only to members.",
   DELETION_ALREADY_PENDING: "You already have a pending deletion request.",
   DELETION_NOT_PENDING: "No pending deletion request was found.",
   INVALID_PHONE_NUMBER: "Enter a valid phone number.",

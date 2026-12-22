@@ -1,5 +1,4 @@
 import { Router } from "express";
-import { randomUUID } from "node:crypto";
 import { ObjectId } from "mongodb";
 import { z } from "zod";
 import type { MyBodyMetrics, MyWeightHistoryResponse } from "@opengym/shared";
@@ -15,7 +14,12 @@ import {
   recordWeightHistoryIfChanged,
 } from "./weightHistory.js";
 import { sendApiError } from "../../core/apiError.js";
-import { acquireLock, redis, releaseLock } from "../../core/redis.js";
+import { redis } from "../../core/redis.js";
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../../core/accountLifecycle.js";
+import { SubscriptionLockTimeoutError } from "../subscriptions/subscriptions.js";
 import { authed, requireRole } from "../../core/middleware.js";
 import { logAudit } from "../../core/audit.js";
 
@@ -59,7 +63,6 @@ const bodyMetricsSchema = z
 
 const BODY_METRICS_RATE_LIMIT = 10;
 const BODY_METRICS_RATE_WINDOW_SECONDS = 60;
-const BODY_METRICS_LOCK_TTL_MS = 5000;
 
 /** Weight history grows with every change; writes are rate-limited per user. */
 async function isBodyMetricsRateLimited(userId: string): Promise<boolean> {
@@ -108,64 +111,72 @@ bodyRouter.patch(
       return;
     }
 
-    // The lock makes the profile write and weight-history append one unit, so
-    // two concurrent requests for one member cannot interleave and append
-    // history in an order inconsistent with the profile.
-    const lockKey = `og:lock:body-metrics:${req.user.id}`;
-    const lockToken = randomUUID();
-    if (!(await acquireLock(lockKey, lockToken, BODY_METRICS_LOCK_TTL_MS))) {
+    try {
+      const body = await withAccountMutation(
+        req.user.id,
+        async (_user, assertOwned) => {
+          await assertOwned();
+          const result = await userCollection().updateOne(
+            { _id: new ObjectId(req.user.id) },
+            {
+              ...(Object.keys(set).length > 0 ? { $set: set } : {}),
+              ...(Object.keys(unset).length > 0 ? { $unset: unset } : {}),
+            },
+          );
+          // Account deletion approval may have raced this request. If no document
+          // matched, the user is gone; appending history would recreate deleted
+          // health data.
+          if (result.matchedCount !== 1) {
+            return null;
+          }
+
+          // Weight history grows only when a real value is written; clearing with
+          // null does not append a history record.
+          if (typeof set.weightKg === "number") {
+            await assertOwned();
+            await recordWeightHistoryIfChanged(req.user.id, set.weightKg);
+          }
+
+          // Return the complete current state, not only fields written by this
+          // request, so the client does not treat other fields as cleared.
+          const doc = await userCollection().findOne(
+            { _id: new ObjectId(req.user.id) },
+            { projection: { age: 1, heightCm: 1, weightKg: 1 } },
+          );
+          // Health-data writes must be auditable (often sensitive-category data).
+          // Record only field names: audit_logs are retained indefinitely, and
+          // copying values there would undermine the right to erasure.
+          await assertOwned();
+          await logAudit(req.user, "body-metrics-updated", req.user.id, {
+            fields: [...Object.keys(set), ...Object.keys(unset)],
+          });
+
+          const body: MyBodyMetrics = {
+            age: typeof doc?.age === "number" ? doc.age : null,
+            heightCm: typeof doc?.heightCm === "number" ? doc.heightCm : null,
+            weightKg: typeof doc?.weightKg === "number" ? doc.weightKg : null,
+          };
+          await assertOwned();
+          return body;
+        },
+      );
+      if (!body) {
+        sendApiError(res, 401, "AUTH_REQUIRED", "Account is no longer active.");
+        return;
+      }
+      res.json(body);
+    } catch (error) {
+      if (error instanceof AccountUnavailableError) {
+        sendApiError(res, 401, "AUTH_REQUIRED", "Account is no longer active.");
+        return;
+      }
+      if (!(error instanceof SubscriptionLockTimeoutError)) throw error;
       sendApiError(
         res,
         429,
         "RATE_LIMITED",
         "Another body metrics update is in progress. Please retry.",
       );
-      return;
-    }
-
-    try {
-      const result = await userCollection().updateOne(
-        { _id: new ObjectId(req.user.id) },
-        {
-          ...(Object.keys(set).length > 0 ? { $set: set } : {}),
-          ...(Object.keys(unset).length > 0 ? { $unset: unset } : {}),
-        },
-      );
-      // Account deletion approval may have raced this request. If no document
-      // matched, the user is gone; appending history would recreate deleted
-      // health data.
-      if (result.matchedCount !== 1) {
-        sendApiError(res, 401, "AUTH_REQUIRED", "Account is no longer active.");
-        return;
-      }
-
-      // Weight history grows only when a real value is written; clearing with
-      // null does not append a history record.
-      if (typeof set.weightKg === "number") {
-        await recordWeightHistoryIfChanged(req.user.id, set.weightKg);
-      }
-
-      // Return the complete current state, not only fields written by this
-      // request, so the client does not treat other fields as cleared.
-      const doc = await userCollection().findOne(
-        { _id: new ObjectId(req.user.id) },
-        { projection: { age: 1, heightCm: 1, weightKg: 1 } },
-      );
-      // Health-data writes must be auditable (often sensitive-category data).
-      // Record only field names: audit_logs are retained indefinitely, and
-      // copying values there would undermine the right to erasure.
-      await logAudit(req.user, "body-metrics-updated", req.user.id, {
-        fields: [...Object.keys(set), ...Object.keys(unset)],
-      });
-
-      const body: MyBodyMetrics = {
-        age: typeof doc?.age === "number" ? doc.age : null,
-        heightCm: typeof doc?.heightCm === "number" ? doc.heightCm : null,
-        weightKg: typeof doc?.weightKg === "number" ? doc.weightKg : null,
-      };
-      res.json(body);
-    } finally {
-      await releaseLock(lockKey, lockToken);
     }
   }),
 );

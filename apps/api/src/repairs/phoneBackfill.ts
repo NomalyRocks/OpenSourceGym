@@ -194,7 +194,12 @@ export async function reconcilePhoneConflictsAfterUserChange(
     PHONE_CONFLICT_COLLECTION,
   );
   const affected = await conflicts
-    .find({ "users.userId": changedUserId })
+    .find({
+      $or: [
+        { "users.userId": changedUserId },
+        { "users.1": { $exists: false } },
+      ],
+    })
     .toArray();
   if (affected.length === 0) return;
 
@@ -205,33 +210,40 @@ export async function reconcilePhoneConflictsAfterUserChange(
   const changedPhoneE164 = tryNormalizePhoneToE164(changedUser?.phone);
 
   for (const conflict of affected) {
-    if (changedPhoneE164 === conflict.phoneE164) continue;
+    if (changedPhoneE164 === conflict.phoneE164 && conflict.users.length >= 2)
+      continue;
 
-    const remainingUsers = conflict.users.filter(
-      (user) => user.userId !== changedUserId,
-    );
-    await conflicts.updateOne(
-      { _id: conflict._id },
-      { $set: { users: remainingUsers } },
-    );
+    const current =
+      changedPhoneE164 === conflict.phoneE164
+        ? await conflicts.findOne({ _id: conflict._id })
+        : await conflicts.findOneAndUpdate(
+            { _id: conflict._id },
+            { $pull: { users: { userId: changedUserId } } },
+            { returnDocument: "after" },
+          );
+    if (!current || current.users.length >= 2) continue;
 
-    if (remainingUsers.length >= 2) continue;
-
-    const remainingUserId = remainingUsers[0]?.userId;
+    const remainingUserId = current.users[0]?.userId;
     if (remainingUserId && ObjectId.isValid(remainingUserId)) {
-      const remainingUserObjectId = new ObjectId(remainingUserId);
       const remainingUser = await users.findOne({
-        _id: remainingUserObjectId,
+        _id: new ObjectId(remainingUserId),
       });
-      const phoneE164 = tryNormalizePhoneToE164(remainingUser?.phone);
-      if (phoneE164) {
+      if (
+        remainingUser?.phone &&
+        tryNormalizePhoneToE164(remainingUser.phone) === current.phoneE164
+      ) {
         await users.updateOne(
-          { _id: remainingUserObjectId },
-          { $set: { phone: phoneE164, phoneE164 } },
+          { _id: remainingUser._id, phone: remainingUser.phone },
+          { $set: { phone: current.phoneE164, phoneE164: current.phoneE164 } },
         );
       }
     }
 
-    await conflicts.deleteOne({ _id: conflict._id });
+    await conflicts.deleteOne({
+      _id: current._id,
+      ...(remainingUserId
+        ? { "users.0.userId": remainingUserId, "users.1": { $exists: false } }
+        : { "users.0": { $exists: false } }),
+    });
   }
 }

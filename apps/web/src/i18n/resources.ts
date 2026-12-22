@@ -1,4 +1,6 @@
 const tr = {
+  "This subscription period is being cancelled.":
+    "Bu üyelik dönemi iptal ediliyor.",
   "No members match these filters.": "Bu filtrelere uyan üye yok.",
   "Membership ended": "Üyelik bitişi",
   "Period ends": "Dönem bitişi",
@@ -250,6 +252,12 @@ const tr = {
   "MFA was enabled.": "MFA etkinleştirildi.",
   "MFA was disabled.": "MFA devre dışı bırakıldı.",
   "The password is incorrect.": "Şifre hatalı.",
+  "An initial password change is not required.":
+    "İlk şifre değişikliği gerekmiyor.",
+  "The new password must differ from the current password.":
+    "Yeni şifre mevcut şifreden farklı olmalıdır.",
+  "The authentication request is too large.":
+    "Kimlik doğrulama isteği çok büyük.",
   "MFA QR code": "MFA QR kodu",
   "Scan the QR code above with your authenticator app (Google Authenticator, Authy, etc.).":
     "Authenticator uygulamanızla (Google Authenticator, Authy vb.) yukarıdaki QR kodu okutun.",
@@ -358,6 +366,7 @@ const tr = {
   "Freezes per member per year": "Üye başına yıllık dondurma",
   "Longest freeze credited (days)": "Geri eklenen en uzun dondurma (gün)",
   "Requested by {{name}}": "Talep eden: {{name}}",
+  "Requested by staff": "Personel tarafından talep edildi",
   "Requested by the member": "Talep eden: üye",
   "Reason: {{reason}}": "Neden: {{reason}}",
   "Cancel period": "Dönemi iptal et",
@@ -494,8 +503,14 @@ const tr = {
     "Çok fazla fotoğraf işlemi yaptınız. Lütfen biraz bekleyin.",
   "The profile photo service is currently unavailable.":
     "Profil fotoğrafı hizmeti şu anda kullanılamıyor.",
-  "Only member accounts can create a deletion request.":
-    "Yalnızca üye hesapları silme talebi oluşturabilir.",
+  "Deletion incomplete": "Silme tamamlanmadı",
+  "Retry deletion": "Silmeyi yeniden dene",
+  "Account deletion is already in progress.":
+    "Hesap silme işlemi zaten devam ediyor.",
+  "Resolve the member's deletion request before changing their role.":
+    "Üyenin rolünü değiştirmeden önce silme talebini sonuçlandırın.",
+  "Account deletion applies only to members.":
+    "Hesap silme işlemi yalnızca üyeler için geçerlidir.",
   "You already have a pending deletion request.":
     "Zaten bekleyen bir silme talebiniz var.",
   "No pending deletion request was found.":

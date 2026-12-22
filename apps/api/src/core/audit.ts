@@ -1,3 +1,4 @@
+import type { Db, ObjectId } from "mongodb";
 import { db } from "./db.js";
 import type { SessionUser } from "./middleware.js";
 
@@ -6,21 +7,34 @@ import type { SessionUser } from "./middleware.js";
  * (null) for chain-level actions such as gym CRUD or chain settings.
  */
 export async function logAudit(
-  actor: Pick<SessionUser, "id" | "email">,
+  actor: { id: string; email: string | null },
   action: string,
   targetId?: string,
   details?: Record<string, unknown>,
   gymId?: string | null,
+  recordId?: ObjectId,
+  database: Db = db,
+  occurredAt = new Date(),
 ): Promise<void> {
-  await db.collection("audit_logs").insertOne({
+  const audit = database.collection("audit_logs");
+  const record = {
     actorId: actor.id,
     actorEmail: actor.email,
     action,
     targetId: targetId ?? null,
     details: details ?? null,
     gymId: gymId ?? null,
-    at: new Date(),
-  });
+    at: occurredAt,
+  };
+  if (recordId) {
+    await audit.updateOne(
+      { _id: recordId },
+      { $setOnInsert: record },
+      { upsert: true },
+    );
+  } else {
+    await audit.insertOne(record);
+  }
 }
 
 /**

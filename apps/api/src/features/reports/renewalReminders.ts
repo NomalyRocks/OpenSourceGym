@@ -5,6 +5,7 @@ import type { Db } from "mongodb";
 import { db, gymCollection } from "../../core/db.js";
 import { excludeFrozenMembersStages } from "../freeze/frozenMembers.js";
 import { reminderConfigOf, type GymDoc } from "../gyms/gyms.js";
+import { visibleSubscriptionFilter } from "../subscriptions/subscriptionVisibility.js";
 import { acquireLock, releaseLock } from "../../core/redis.js";
 import {
   remainingDays,
@@ -99,7 +100,7 @@ async function sweepGym(
   const cursor = database.collection("subscriptions").aggregate<DueRow>([
     // Frozen members are paused: no reminder while a freeze is open.
     ...(await excludeFrozenMembersStages(database)),
-    { $match: { gymIds: gym._id } },
+    { $match: { gymIds: gym._id, ...visibleSubscriptionFilter } },
     { $sort: { userId: 1, endsAt: -1, _id: -1 } },
     {
       $group: {
@@ -167,9 +168,7 @@ async function sweepGym(
         {
           userId: row._id,
           subscriptionId: row.subscriptionId,
-          endsAt: row.endsAt,
-          email,
-          firstName: row.user?.firstName ?? "",
+          gymId: gym._id.toHexString(),
           gymName,
           thresholdDays: threshold,
           automatic: true,
@@ -180,7 +179,11 @@ async function sweepGym(
       );
       if (outcome.status === "sent") report.sent++;
       else if (outcome.status === "already-sent") report.alreadySent++;
-      else report.cooledDown++;
+      else if (
+        outcome.status !== "not-found" &&
+        outcome.status !== "timeline-pending"
+      )
+        report.cooledDown++;
     } catch (err) {
       // One failed send must not stop the sweep; because its record is rolled
       // back, the next run retries it.

@@ -1,7 +1,7 @@
 import express, { Router } from "express";
 import { ObjectId } from "mongodb";
 import { sendApiError } from "../../core/apiError.js";
-import { authed, requireRole } from "../../core/middleware.js";
+import { accountMutation, requireRole } from "../../core/middleware.js";
 import { endFreeze, startFreeze } from "../freeze/freeze.js";
 import { SubscriptionLockTimeoutError } from "../subscriptions/subscriptions.js";
 import { logMemberAudit } from "../members/memberScope.js";
@@ -71,7 +71,7 @@ function sendSubscriptionBusy(res: express.Response): void {
 freezeRouter.post(
   "/freeze",
   requireRole("member"),
-  authed(async (req, res) => {
+  accountMutation(async (req, res) => {
     if (req.user.ban) {
       sendApiError(
         res,
@@ -116,7 +116,7 @@ freezeRouter.post(
 freezeRouter.delete(
   "/freeze",
   requireRole("member"),
-  authed(async (req, res) => {
+  accountMutation(async (req, res) => {
     try {
       const result = await endFreeze(new ObjectId(req.user.id), {
         reason: "resumed",

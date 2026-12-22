@@ -1,14 +1,17 @@
 import { Router, type Response } from "express";
-import { ObjectId } from "mongodb";
 import { z } from "zod";
 import type {
   CancelSubscriptionResponse,
   PackageDuration,
 } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
-import { toObjectId, userCollection } from "../../core/db.js";
+import { db, toObjectId, userCollection } from "../../core/db.js";
 import { logAuditPerGym } from "../../core/audit.js";
-import { authed, requireRole } from "../../core/middleware.js";
+import {
+  accountMutationFor,
+  authed,
+  requireRole,
+} from "../../core/middleware.js";
 import { canAccessGym, validateSubscriptionGymIds } from "../gyms/gyms.js";
 import { findPackage } from "../packages/packages.js";
 import { getChainCurrency } from "../payments/money.js";
@@ -16,10 +19,12 @@ import {
   cancelScheduledSubscription,
   createSequentialSubscription,
   findSubscription,
+  publishSubscriptionSaleAudit,
   RequestIdConflictError,
   setSubscriptionGymIds,
   subscriptionCollection,
   SubscriptionLockTimeoutError,
+  SubscriptionUserNotFoundError,
   type SaleSnapshot,
 } from "./subscriptions.js";
 import { mayChoosePrice } from "./sale.js";
@@ -28,6 +33,10 @@ import { canSeeSale, toSubscriptionDtos } from "./subscriptionDto.js";
 import { listSubscriptionsWithDebt } from "./subscriptionsWithDebt.js";
 
 export const subscriptionsRouter: Router = Router();
+const mutateSubscription = accountMutationFor(async (req) => {
+  const id = toObjectId(String(req.params.id ?? ""));
+  return id ? ((await findSubscription(id))?.userId ?? null) : null;
+});
 
 type GymCheckFailure = Extract<
   Awaited<ReturnType<typeof validateSubscriptionGymIds>>,
@@ -55,13 +64,17 @@ function sendGymCheckError(res: Response, reason: GymCheckFailure): void {
   }
 }
 
+const sellSubscription = accountMutationFor((req) =>
+  toObjectId(String(req.body?.userId ?? "")),
+);
+
 // US-6: sell a period (catalog package or custom grant). Members are chain-wide,
 // so the route is not gym-scoped; instead the caller must have access to EVERY
 // gym listed.
 subscriptionsRouter.post(
   "/subscriptions",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  sellSubscription(async (req, res) => {
     const parsed = confirmedSaleSchema.safeParse(req.body ?? {});
     const targetId = parsed.success ? toObjectId(parsed.data.userId) : null;
     if (!parsed.success || !targetId) {
@@ -83,6 +96,11 @@ subscriptionsRouter.post(
       if (earlier && canSeeSale(req.user, earlier.gymIds ?? [])) {
         if (!earlier.userId.equals(targetId))
           throw new RequestIdConflictError();
+        await publishSubscriptionSaleAudit(
+          earlier,
+          db,
+          earlier.createdBy === req.user.id ? req.user.email : null,
+        );
         res.json({
           ok: true,
           id: earlier._id.toHexString(),
@@ -198,34 +216,18 @@ subscriptionsRouter.post(
         sale,
         requestId: body.requestId,
       });
-      if (created.replayed) {
-        const period = await findSubscription(created.id);
-        if (!period || !canSeeSale(req.user, period.gymIds ?? [])) {
-          throw new RequestIdConflictError();
-        }
+      const period = await findSubscription(created.id);
+      if (
+        !period ||
+        (created.replayed && !canSeeSale(req.user, period.gymIds ?? []))
+      ) {
+        throw new RequestIdConflictError();
       }
-      if (!created.replayed) {
-        const gymHexIds = gymCheck.ids.map((id) => id.toHexString());
-        await logAuditPerGym(
-          req.user,
-          "subscription-created",
-          body.userId,
-          {
-            package: sale.packageName,
-            packageId: sale.packageId?.toHexString() ?? null,
-            duration,
-            listPriceMinor,
-            priceMinor: sale.priceMinor,
-            currency: sale.currency,
-            custom: "custom" in body,
-            startsAt: created.startsAt.toISOString(),
-            endsAt: created.endsAt.toISOString(),
-            subscriptionId: created.id.toHexString(),
-            gymIds: gymHexIds,
-          },
-          gymHexIds,
-        );
-      }
+      await publishSubscriptionSaleAudit(
+        period,
+        db,
+        period.createdBy === req.user.id ? req.user.email : null,
+      );
       res.json({
         ok: true,
         id: created.id.toHexString(),
@@ -233,6 +235,10 @@ subscriptionsRouter.post(
         endsAt: created.endsAt.toISOString(),
       });
     } catch (error) {
+      if (error instanceof SubscriptionUserNotFoundError) {
+        sendApiError(res, 404, "USER_NOT_FOUND", "User not found.");
+        return;
+      }
       if (error instanceof SubscriptionLockTimeoutError) {
         sendApiError(
           res,
@@ -266,85 +272,66 @@ const setSubscriptionGymsSchema = z
 subscriptionsRouter.put(
   "/subscriptions/:id/gyms",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateSubscription(async (req, res) => {
     const subscriptionId = toObjectId(String(req.params.id ?? ""));
     const parsed = setSubscriptionGymsSchema.safeParse(req.body ?? {});
     if (!subscriptionId || !parsed.success) {
       sendApiError(res, 400, "INVALID_GYMS", "Select at least one active gym.");
       return;
     }
-    const subscription = await findSubscription(subscriptionId);
-    if (!subscription) {
-      sendApiError(
-        res,
-        404,
-        "SUBSCRIPTION_NOT_FOUND",
-        "Subscription not found.",
-      );
-      return;
-    }
-    if (subscription.endsAt.getTime() <= Date.now()) {
-      sendApiError(
-        res,
-        409,
-        "SUBSCRIPTION_ENDED",
-        "This subscription period has already ended.",
-      );
-      return;
-    }
-    const before = (subscription.gymIds ?? []).map((id) => id.toHexString());
-    const requested = [
-      ...new Set(parsed.data.gymIds.map((id) => id.toLowerCase())),
-    ];
-    if (requested.length === 0) {
-      sendApiError(res, 400, "INVALID_GYMS", "Select at least one active gym.");
-      return;
-    }
-    const added = requested.filter((id) => !before.includes(id));
-    const removed = before.filter((id) => !requested.includes(id));
-    if (removed.some((id) => !canAccessGym(req.user, id))) {
-      sendApiError(
-        res,
-        403,
-        "GYM_OUT_OF_SCOPE",
-        "A selected gym is outside your scope.",
-      );
-      return;
-    }
-    // Only newly added gyms must be active and in scope; gyms already on the
-    // period are kept even if one has since been deactivated.
-    if (added.length > 0) {
-      const gymCheck = await validateSubscriptionGymIds(added, req.user);
-      if (!gymCheck.ok) {
-        sendGymCheckError(res, gymCheck.reason);
+    const result = await setSubscriptionGymIds(
+      subscriptionId,
+      parsed.data.gymIds,
+      req.user,
+    );
+    switch (result.status) {
+      case "not-found":
+        sendApiError(
+          res,
+          404,
+          "SUBSCRIPTION_NOT_FOUND",
+          "Subscription not found.",
+        );
         return;
+      case "member-not-found":
+        sendApiError(res, 404, "USER_NOT_FOUND", "User not found.");
+        return;
+      case "ended":
+        sendApiError(
+          res,
+          409,
+          "SUBSCRIPTION_ENDED",
+          "This subscription period has already ended.",
+        );
+        return;
+      case "cancelling":
+        sendApiError(
+          res,
+          409,
+          "SUBSCRIPTION_CANCELLING",
+          "This subscription period is being cancelled.",
+        );
+        return;
+      case "invalid-gyms":
+        sendGymCheckError(res, result.reason);
+        return;
+      case "updated": {
+        const { subscription, before, changed } = result;
+        await logAuditPerGym(
+          req.user,
+          "subscription-gyms-updated",
+          subscription.userId.toHexString(),
+          {
+            subscriptionId: subscriptionId.toHexString(),
+            before,
+            after: subscription.gymIds.map((id) => id.toHexString()),
+          },
+          changed,
+        );
+        const [body] = await toSubscriptionDtos([subscription], req.user);
+        res.json(body);
       }
     }
-    const kept = (subscription.gymIds ?? []).filter((id) =>
-      requested.includes(id.toHexString()),
-    );
-    const next = [...kept, ...added.map((id) => new ObjectId(id))];
-    const updated = await setSubscriptionGymIds(subscriptionId, next);
-    if (!updated) {
-      sendApiError(
-        res,
-        404,
-        "SUBSCRIPTION_NOT_FOUND",
-        "Subscription not found.",
-      );
-      return;
-    }
-    const after = next.map((id) => id.toHexString());
-    // One row per gym whose membership changed, so each gym's admins see it.
-    await logAuditPerGym(
-      req.user,
-      "subscription-gyms-updated",
-      updated.userId.toHexString(),
-      { subscriptionId: subscriptionId.toHexString(), before, after },
-      [...added, ...removed],
-    );
-    const [body] = await toSubscriptionDtos([updated], req.user);
-    res.json(body);
   }),
 );
 
@@ -353,7 +340,7 @@ subscriptionsRouter.put(
 subscriptionsRouter.delete(
   "/subscriptions/:id",
   requireRole("owner", "admin", "staff"),
-  authed(async (req, res) => {
+  mutateSubscription(async (req, res) => {
     const subscriptionId = toObjectId(String(req.params.id ?? ""));
     if (!subscriptionId) {
       sendApiError(
@@ -368,6 +355,8 @@ subscriptionsRouter.delete(
       const result = await cancelScheduledSubscription(
         subscriptionId,
         (gymIds) => gymIds.every((gymId) => canAccessGym(req.user, gymId)),
+        db,
+        req.user,
       );
       switch (result.status) {
         case "not-found":
@@ -403,25 +392,7 @@ subscriptionsRouter.delete(
           );
           return;
       }
-      const { cancelled, shifted } = result;
-      const gymHexIds = (cancelled.gymIds ?? []).map((id) => id.toHexString());
-      await logAuditPerGym(
-        req.user,
-        "subscription-cancelled",
-        cancelled.userId.toHexString(),
-        {
-          subscriptionId: cancelled._id.toHexString(),
-          startsAt: cancelled.startsAt.toISOString(),
-          endsAt: cancelled.endsAt.toISOString(),
-          gymIds: gymHexIds,
-          shifted: shifted.map((doc) => ({
-            id: doc._id.toHexString(),
-            startsAt: doc.startsAt.toISOString(),
-            endsAt: doc.endsAt.toISOString(),
-          })),
-        },
-        gymHexIds,
-      );
+      const { shifted } = result;
       const body: CancelSubscriptionResponse = {
         ok: true,
         shifted: await toSubscriptionDtos(shifted, req.user),

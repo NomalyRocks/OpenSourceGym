@@ -5,14 +5,23 @@ import { emailOTP, twoFactor } from "better-auth/plugins";
 import { expo } from "@better-auth/expo";
 import { createHash, randomUUID } from "node:crypto";
 import { getLegalConfig } from "../features/settings/legal.js";
-import { MongoServerError } from "mongodb";
-import { db, userCollection } from "../core/db.js";
+import { MongoServerError, ObjectId } from "mongodb";
+import {
+  AccountUnavailableError,
+  withAccountMutation,
+} from "../core/accountLifecycle.js";
+import { SubscriptionLockTimeoutError } from "../core/redisLock.js";
+import { db, userCollection, type UserDocument } from "../core/db.js";
 import { acquireLock, redis } from "../core/redis.js";
-import { createAuthSecondaryStorage } from "./authStorage.js";
+import {
+  createAuthSecondaryStorage,
+  reserveAuthAttempt,
+} from "./authStorage.js";
 import { sendMail } from "../core/mailer.js";
 import { env } from "../core/env.js";
 import { enforceSessionPolicy } from "../features/gate/sharing.js";
-import { revokeUserSessions } from "./sessions.js";
+import { isSessionRevoked, revokeUserSessions } from "./sessions.js";
+import { guardCredentialTransitions } from "./credentialTransitions.js";
 import {
   isInitialAdminSeedInput,
   INITIAL_ADMIN_PHONE,
@@ -66,11 +75,8 @@ function normalizePhoneForApi(value: unknown): string {
 const DEV_TEST_EMAIL_DOMAIN = "@test.com";
 const DEV_TEST_OTP = "111111";
 
-// better-auth's email-OTP attempt counter is a find-then-update, so parallel
-// wrong guesses all read the same count and share one slot; the only other cap
-// is the per-IP rule, which rotates away with many IPs. This atomic per-email
-// counter is the real ceiling on guessing a 6-digit code. It is keyed by email
-// only (not OTP type) and is never reset when a new code is requested.
+// Reserve OTP verification attempts atomically in one window per email, shared
+// across OTP purposes. Issuing another code keeps the existing window.
 const OTP_ATTEMPT_LIMIT = 5;
 const OTP_ATTEMPT_WINDOW_SECONDS = 600;
 const OTP_ATTEMPT_PATHS = new Set([
@@ -79,11 +85,11 @@ const OTP_ATTEMPT_PATHS = new Set([
   "/email-otp/reset-password",
   "/sign-in/email-otp",
 ]);
-const otpAttemptStorage = createAuthSecondaryStorage(redis);
 
 function isDevTestEmail(email: string): boolean {
   return (
     env.nodeEnv === "development" &&
+    !env.allowDevLan &&
     email.toLowerCase().endsWith(DEV_TEST_EMAIL_DOMAIN)
   );
 }
@@ -177,6 +183,27 @@ async function reservePhoneForSignup(phoneE164: string): Promise<void> {
   if (!reserved) throw duplicatePhoneError();
 }
 
+async function withAuthAccount<T>(
+  id: string,
+  work: (user: UserDocument, assertOwned: () => Promise<void>) => Promise<T>,
+): Promise<T> {
+  try {
+    return await withAccountMutation(id, work);
+  } catch (error) {
+    if (error instanceof AccountUnavailableError) {
+      throw new APIError("UNAUTHORIZED", {
+        message: "Account is no longer active.",
+      });
+    }
+    if (error instanceof SubscriptionLockTimeoutError) {
+      throw new APIError("SERVICE_UNAVAILABLE", {
+        message: "Account is busy. Please retry.",
+      });
+    }
+    throw error;
+  }
+}
+
 export const auth = betterAuth({
   baseURL: env.betterAuthUrl,
   secret: env.betterAuthSecret,
@@ -196,28 +223,6 @@ export const auth = betterAuth({
     requireEmailVerification: true,
     minPasswordLength: 8,
     revokeSessionsOnPasswordReset: true,
-    // BetterAuth's own revokeSessionsOnPasswordReset (internalAdapter.
-    // deleteUserSessions) deletes the Mongo session rows but only the Redis
-    // blobs whose tokens are in the "active-sessions-<userId>" list. Phase 6
-    // enforceSessionPolicy eviction (sharing.ts) and concurrent sign-ins can
-    // leave a live blob out of that list, and findSession accepts a Redis blob
-    // as valid without consulting Mongo. Since better-auth 1.7 that revocation
-    // runs inside the reset transaction BEFORE this hook, so the Mongo rows are
-    // already gone here; the session.delete.after database hook below is what
-    // deletes each removed row's Redis blob. revokeUserSessions() remains as a
-    // second sweep: it clears the list key and any session row still in Mongo,
-    // but a sign-in racing the reset within milliseconds can still leave a
-    // blob. It does not touch mustChangePassword—it was added only for session
-    // revocation.
-    // The password hash is already written when this runs, so a throw would
-    // tell the user the password did not change; swallow and only log errors.
-    onPasswordReset: async ({ user }) => {
-      try {
-        await revokeUserSessions(user.id);
-      } catch (err) {
-        console.error("onPasswordReset: revokeUserSessions failed", err);
-      }
-    },
   },
 
   user: {
@@ -242,6 +247,18 @@ export const auth = betterAuth({
         required: false,
         defaultValue: false,
         input: false,
+      },
+      sessionsValidAfter: {
+        type: "date",
+        required: false,
+        input: false,
+        returned: false,
+      },
+      sessionsValidAfterSessionId: {
+        type: "string",
+        required: false,
+        input: false,
+        returned: false,
       },
       // Region-neutral consents: text varies with the operator's applicable law
       // (KVKK, GDPR, CCPA...), so the field names are neutral.
@@ -297,7 +314,8 @@ export const auth = betterAuth({
       ) {
         const email = ctx.body.email.trim().toLowerCase();
         if (!isDevTestEmail(email)) {
-          const attempts = await otpAttemptStorage.increment!(
+          const attempts = await reserveAuthAttempt(
+            redis,
             `og:otp-attempts:${email}`,
             OTP_ATTEMPT_WINDOW_SECONDS,
           );
@@ -317,6 +335,59 @@ export const auth = betterAuth({
           }
         }
       }
+
+      // Keep session creation and user updates registered through the adapter's
+      // cache publication. Refreshes on the read path are fenced by Redis.
+      const adapter = ctx.context.internalAdapter;
+      return {
+        context: {
+          context: {
+            internalAdapter: {
+              ...adapter,
+              // HTTP auth endpoints also use the durable cutoff. Protected
+              // Express routes already check it on their normal user read.
+              ...(ctx.request && {
+                findSession: async (token: string) => {
+                  const found = await adapter.findSession(token);
+                  if (!found) return null;
+                  const user = await userCollection().findOne(
+                    { _id: new ObjectId(found.user.id) },
+                    {
+                      projection: {
+                        sessionsValidAfter: 1,
+                        sessionsValidAfterSessionId: 1,
+                      },
+                    },
+                  );
+                  return user && !isSessionRevoked(user, found.session)
+                    ? found
+                    : null;
+                },
+              }),
+              ...guardCredentialTransitions(
+                adapter,
+                ctx.path,
+                withAuthAccount,
+                revokeUserSessions,
+              ),
+              updateUser: (...args: Parameters<typeof adapter.updateUser>) =>
+                withAuthAccount(args[0], () => adapter.updateUser(...args)),
+              updateUserByEmail: async (
+                ...args: Parameters<typeof adapter.updateUserByEmail>
+              ) => {
+                const account = await adapter.findUserByEmail(args[0]);
+                if (!account)
+                  throw new APIError("UNAUTHORIZED", {
+                    message: "Account is no longer active.",
+                  });
+                return withAuthAccount(account.user.id, () =>
+                  adapter.updateUser(account.user.id, args[1]),
+                );
+              },
+            },
+          },
+        },
+      };
     }),
     // A correct code proves possession of the mailbox, so a real user's
     // check + reset flow is not charged twice against the cap.
@@ -436,18 +507,20 @@ export const auth = betterAuth({
         },
         after: async (session) => {
           try {
-            await enforceSessionPolicy(
-              session as unknown as { userId: string },
+            const subject = session as unknown as { userId: string };
+            await withAccountMutation(subject.userId, () =>
+              enforceSessionPolicy(subject),
             );
           } catch (err) {
-            console.error("session policy enforcement failed:", err);
+            if (!(err instanceof AccountUnavailableError)) {
+              console.error("session policy enforcement failed:", err);
+            }
           }
         },
       },
       // BetterAuth deletes Redis session blobs only for tokens listed in
-      // "active-sessions-<userId>" (see onPasswordReset above). Delete the blob
-      // of every Mongo session row it removes, so an unlisted token cannot
-      // outlive a password reset or other bulk revocation.
+      // "active-sessions-<userId>". Also remove the blob of each Mongo row
+      // deleted through the library's other session management routes.
       delete: {
         after: async (session) => {
           await redis.del(session.token).catch(console.error);
@@ -468,6 +541,7 @@ export const auth = betterAuth({
         return isDevTestEmail(email) ? DEV_TEST_OTP : undefined;
       },
       async sendVerificationOTP({ email, otp, type }) {
+        if (isInitialAdminSeedInput(email, INITIAL_ADMIN_PHONE)) return;
         if (isDevTestEmail(email)) {
           console.log(
             `[mail:dev-test] to=${email} type=${type} otp=${otp} (SMTP skipped, @test.com)`,

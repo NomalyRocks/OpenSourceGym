@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import { ObjectId } from "mongodb";
+import { Collection, ObjectId } from "mongodb";
 import test from "node:test";
 
 const mongoUri = process.env.TEST_MONGODB_URI;
@@ -41,8 +41,12 @@ test(
       { attachDeviceGateway },
       { markInside },
       { ensureIndexes },
-      { isGateOpenRateLimited },
-      { acquirePassageLock, releasePassageLock },
+      {
+        acquirePassageLock,
+        isGateOpenRateLimited,
+        releasePassageLock,
+        withGateUserLifecycleLock,
+      },
     ] = await Promise.all([
       import("express"),
       import("node:http"),
@@ -56,7 +60,6 @@ test(
       import("../../src/features/devices/gateway.js"),
       import("../../src/features/gyms/occupancy.js"),
       import("../../src/core/indexes.js"),
-      import("../../src/features/gate/locks.js"),
       import("../../src/features/gate/locks.js"),
     ]);
     const app = express();
@@ -106,11 +109,13 @@ test(
       method: string,
       path: string,
       body?: unknown,
+      signal?: AbortSignal,
     ) {
       const response = await fetch(`${base}${path}`, {
         method,
         headers: { cookie, "content-type": "application/json" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal,
       });
       return { status: response.status, body: (await response.json()) as any };
     }
@@ -393,7 +398,7 @@ test(
         },
       );
       await t.test(
-        "QR refusals preserve reason and queue null staffReason without code",
+        "QR refusals preserve reason and queue no staffReason or code",
         async () => {
           const refused = await call(
             member.cookie,
@@ -405,14 +410,78 @@ test(
           const queued = await redis.lRange("og:entry-events", 0, -1);
           const raw = queued.find((value) => {
             const event = JSON.parse(value);
-            return event.userId === member.id && event.source === "qr";
+            return event.userId === member.id && event.source !== "reception";
           });
           assert.ok(raw);
           const event = JSON.parse(raw);
           assert.equal(event.reason, "INVALID_QR");
-          assert.equal(event.staffReason, null);
+          assert.equal(event.staffReason ?? null, null);
           assert.equal(Object.hasOwn(event, "code"), false);
           await redis.lRem("og:entry-events", 1, raw);
+        },
+      );
+      await t.test(
+        "QR entry reports dispatch without waiting for failed registration cleanup",
+        async (sub) => {
+          const location = { lat: 41, lng: 29, radiusM: 100 };
+          await db
+            .collection("gyms")
+            .updateOne({ _id: new ObjectId(gymId) }, { $set: { location } });
+          const userId = new ObjectId(owner.id);
+          let releaseCleanup!: () => void;
+          const cleanupMayFinish = new Promise<void>((resolve) => {
+            releaseCleanup = resolve;
+          });
+          let closingRegistration: string | undefined;
+          const updateOne = Collection.prototype.updateOne;
+          sub.mock.method(
+            Collection.prototype,
+            "updateOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof updateOne>
+            ) {
+              const [filter, update] = args;
+              if (
+                this.collectionName === "user" &&
+                userId.equals(filter._id) &&
+                typeof filter.lifecycleOperation === "string" &&
+                "$unset" in update &&
+                Object.hasOwn(update.$unset ?? {}, "lifecycleOperation")
+              ) {
+                closingRegistration = filter.lifecycleOperation;
+                await cleanupMayFinish;
+                throw new Error("Fixture registration cleanup unavailable");
+              }
+              return updateOne.apply(this, args);
+            },
+          );
+          try {
+            const signal = AbortSignal.timeout(5_000);
+            const command = once(socket, "message", { signal });
+            const [opened, [message]] = await Promise.all([
+              call(
+                owner.cookie,
+                "POST",
+                "/api/me/gate-scan",
+                { qr: device.qrContent, lat: location.lat, lng: location.lng },
+                signal,
+              ),
+              command,
+            ]);
+            assert.equal(opened.status, 200);
+            assert.equal(opened.body.direction, "in");
+            assert.equal(JSON.parse(message.toString()).side, "in");
+            assert.ok(closingRegistration);
+            const user = await db.collection("user").findOne({ _id: userId });
+            assert.equal(user?.lifecycleOperation, closingRegistration);
+          } finally {
+            releaseCleanup();
+            // Wait for the scan's guarded work to finish before restoring mocks.
+            await withGateUserLifecycleLock(owner.id, async () => {});
+          }
+          const user = await db.collection("user").findOne({ _id: userId });
+          assert.equal(user?.lifecycleOperation, closingRegistration);
         },
       );
       await t.test(

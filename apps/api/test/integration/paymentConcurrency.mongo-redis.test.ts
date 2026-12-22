@@ -53,6 +53,7 @@ test(
       { createServer },
       { auth },
       { paymentsRouter },
+      { userLifecycleLockKey },
     ] = await Promise.all([
       import("../../src/core/db.js"),
       import("../../src/core/redis.js"),
@@ -65,6 +66,7 @@ test(
       import("node:http"),
       import("../../src/auth/auth.js"),
       import("../../src/features/payments/router.js"),
+      import("../../src/core/accountLifecycle.js"),
     ]);
 
     const app = express();
@@ -134,8 +136,8 @@ test(
       userId: ObjectId,
       first: () => Promise<T>,
       second: () => Promise<U>,
+      key = subscriptionUserLockKey(userId.toHexString()),
     ): Promise<[T, U]> {
-      const key = subscriptionUserLockKey(userId.toHexString());
       const acquired = signal();
       const waiting = signal();
       const release = signal();
@@ -217,40 +219,25 @@ test(
           assert.ok(cookie);
           const userId = new ObjectId();
           const id = await createPeriod(userId);
-          const bothUpdating = signal();
-          let arrivals = 0;
-          const originalUpdate = Collection.prototype.findOneAndUpdate;
-          t.mock.method(
-            Collection.prototype,
-            "findOneAndUpdate",
-            async function (
-              this: Collection,
-              ...args: Parameters<typeof originalUpdate>
-            ) {
-              if (
-                this.collectionName === "subscriptions" &&
-                id.equals(args[0]._id)
-              ) {
-                if (++arrivals === 2) bothUpdating.resolve();
-                await bothUpdating.promise;
-              }
-              return originalUpdate.apply(this, args);
-            },
-          );
           const dates = [
             "2026-11-15T00:00:00.000Z",
             "2026-11-20T00:00:00.000Z",
           ];
-          const results = await Promise.all(
-            dates.map(async (nextPaymentDue) => {
-              const response = await fetch(`${base}/subscriptions/${id}/sale`, {
-                method: "PATCH",
-                headers: { cookie, "content-type": "application/json" },
-                body: JSON.stringify({ nextPaymentDue }),
-              });
-              assert.equal(response.status, 200);
-              return (await response.json()) as Subscription;
-            }),
+          const edit = (nextPaymentDue: string) => async () => {
+            const response = await fetch(`${base}/subscriptions/${id}/sale`, {
+              method: "PATCH",
+              headers: { cookie, "content-type": "application/json" },
+              body: JSON.stringify({ nextPaymentDue }),
+            });
+            assert.equal(response.status, 200);
+            return (await response.json()) as Subscription;
+          };
+          const results = await contend(
+            t,
+            userId,
+            edit(dates[0]!),
+            edit(dates[1]!),
+            userLifecycleLockKey(userId.toHexString()),
           );
           assert.deepEqual(
             results.map((result) => result.sale?.nextPaymentDue).sort(),
@@ -289,6 +276,46 @@ test(
             stored?.sale?.nextPaymentDue?.toISOString(),
             second.details.after,
           );
+
+          // The audited "before" is the value the update replaced, even when a
+          // write outside the member lock lands just ahead of it.
+          const unlocked = new Date("2026-12-01T00:00:00.000Z");
+          const originalUpdate = Collection.prototype.findOneAndUpdate;
+          let raced = false;
+          const mocked = t.mock.method(
+            Collection.prototype,
+            "findOneAndUpdate",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof originalUpdate>
+            ) {
+              if (
+                !raced &&
+                this.collectionName === "subscriptions" &&
+                id.equals(args[0]._id)
+              ) {
+                raced = true;
+                await subscriptionCollection().updateOne(
+                  { _id: id },
+                  { $set: { "sale.nextPaymentDue": unlocked } },
+                );
+              }
+              return originalUpdate.apply(this, args);
+            },
+          );
+          const last = "2026-12-10T00:00:00.000Z";
+          try {
+            await edit(last)();
+          } finally {
+            mocked.mock.restore();
+          }
+          assert.ok(raced);
+          const lastAudit = await db.collection("audit_logs").findOne({
+            action: "subscription-sale-updated",
+            targetId: userId.toHexString(),
+            "details.after": last,
+          });
+          assert.equal(lastAudit?.details.before, unlocked.toISOString());
         },
       );
 

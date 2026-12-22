@@ -1,7 +1,7 @@
 import express, { Router } from "express";
 import type { ProfilePhotoResponse } from "@opengym/shared";
 import { sendApiError } from "../../core/apiError.js";
-import { authed, requireRole } from "../../core/middleware.js";
+import { accountMutation, authed, requireRole } from "../../core/middleware.js";
 import { logAudit } from "../../core/audit.js";
 import {
   ProfilePhotoBusyError,
@@ -28,7 +28,7 @@ profileRouter.put(
   "/profile-photo",
   requireRole("member"),
   express.raw({ type: "*/*", limit: "10mb" }),
-  authed(async (req, res) => {
+  accountMutation(async (req, res) => {
     if (!Buffer.isBuffer(req.body)) {
       sendApiError(
         res,
@@ -78,7 +78,7 @@ profileRouter.put(
 profileRouter.delete(
   "/profile-photo",
   requireRole("member"),
-  authed(async (req, res) => {
+  accountMutation(async (req, res) => {
     try {
       await removeUserProfilePhoto(req.user.id);
       await logAudit(req.user, "profile-photo-removed", req.user.id);

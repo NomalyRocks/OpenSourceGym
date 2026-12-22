@@ -50,11 +50,13 @@ export async function isGateScanRateLimited(userId: string): Promise<boolean> {
  * signal/audit records. Without a fingerprint header (for example iOS or web),
  * a one-way SHA-256 token hash stands in for the device identity.
  */
-function resolveDeviceFingerprint(req: AuthedRequest): string | null {
-  const headerFp = req.header("x-device-fingerprint");
+function resolveDeviceFingerprint(
+  headerFp: string | undefined,
+  sessionToken: string,
+): string | null {
   if (headerFp && /^[a-f0-9]{64}$/.test(headerFp)) return headerFp;
-  return req.sessionToken
-    ? createHash("sha256").update(req.sessionToken).digest("hex")
+  return sessionToken
+    ? createHash("sha256").update(sessionToken).digest("hex")
     : null;
 }
 
@@ -64,13 +66,17 @@ function resolveDeviceFingerprint(req: AuthedRequest): string | null {
  * rejected; it is processed only as a signal.
  */
 export async function recordLocationDrift(
-  req: AuthedRequest,
+  user: Pick<AuthedRequest["user"], "id" | "email">,
+  request: { fingerprintHeader: string | undefined; sessionToken: string },
   lat: number,
   lng: number,
   gymId: string,
 ): Promise<void> {
-  const fingerprintId = resolveDeviceFingerprint(req);
-  const locKey = QR_LOC_KEY(req.user.id);
+  const fingerprintId = resolveDeviceFingerprint(
+    request.fingerprintHeader,
+    request.sessionToken,
+  );
+  const locKey = QR_LOC_KEY(user.id);
   const prevRaw = await redis.get(locKey);
   if (prevRaw && fingerprintId) {
     const prev = JSON.parse(prevRaw) as {
@@ -87,7 +93,7 @@ export async function recordLocationDrift(
       const distanceM = distanceMeters(prev.lat, prev.lng, lat, lng);
       if (distanceM > LOCATION_DRIFT_THRESHOLD_M) {
         await recordSharingSignal(
-          req.user,
+          user,
           "location-inconsistency",
           {
             distanceM,
