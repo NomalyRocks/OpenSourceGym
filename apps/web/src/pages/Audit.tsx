@@ -148,43 +148,45 @@ export function Audit() {
       </div>
       {error && <div className="msg error">{error}</div>}
       <div className="panel">
-        <table>
-          <thead>
-            <tr>
-              <th>{t("Time")}</th>
-              <th>{t("Actor")}</th>
-              <th>{t("Action")}</th>
-              <th>{t("Details")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {entries.map((e) => {
-              const actionLabel = actionLabels[e.action];
-              return (
-                <tr key={e.id}>
-                  <td>
-                    {new Date(e.at).toLocaleString(
-                      dateLocale(i18n.resolvedLanguage),
-                    )}
-                  </td>
-                  <td>{e.actorEmail}</td>
-                  <td>{actionLabel ? t(actionLabel) : e.action}</td>
-                  <td>{e.details ? JSON.stringify(e.details) : "—"}</td>
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>{t("Time")}</th>
+                <th>{t("Actor")}</th>
+                <th>{t("Action")}</th>
+                <th>{t("Details")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {entries.map((e) => {
+                const actionLabel = actionLabels[e.action];
+                return (
+                  <tr key={e.id}>
+                    <td>
+                      {new Date(e.at).toLocaleString(
+                        dateLocale(i18n.resolvedLanguage),
+                      )}
+                    </td>
+                    <td>{e.actorEmail}</td>
+                    <td>{actionLabel ? t(actionLabel) : e.action}</td>
+                    <td>{e.details ? JSON.stringify(e.details) : "—"}</td>
+                  </tr>
+                );
+              })}
+              {entries.length === 0 && !error && !loading && (
+                <tr>
+                  <td colSpan={4}>{t("No records.")}</td>
                 </tr>
-              );
-            })}
-            {entries.length === 0 && !error && !loading && (
-              <tr>
-                <td colSpan={4}>{t("No records.")}</td>
-              </tr>
-            )}
-            {loading && (
-              <tr>
-                <td colSpan={4}>{t("Loading…")}</td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+              )}
+              {loading && (
+                <tr>
+                  <td colSpan={4}>{t("Loading…")}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
         {nextCursor && (
           <button
             onClick={loadNextPage}

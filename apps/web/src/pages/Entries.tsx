@@ -194,71 +194,73 @@ export function Entries() {
       </div>
       {error && <div className="msg error">{error}</div>}
       <div className="panel">
-        <table>
-          <thead>
-            <tr>
-              <th>{t("Time")}</th>
-              <th>{t("Device")}</th>
-              <th>{t("Member")}</th>
-              <th>{t("Source")}</th>
-              <th>{t("Result")}</th>
-              <th>{t("Distance")}</th>
-              <th>{t("Reason")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {entries.map((e) => (
-              <tr key={e.id}>
-                <td>{new Date(e.at).toLocaleString(locale)}</td>
-                <td>{e.deviceName || "—"}</td>
-                <td>
-                  {e.userId ? (
-                    <button
-                      type="button"
-                      className="link-btn"
-                      onClick={() => setDrawerUserId(e.userId)}
-                    >
-                      {e.memberName ?? t("Unknown member")}
-                    </button>
-                  ) : (
-                    (e.memberName ?? "—")
-                  )}
-                </td>
-                <td
-                  title={
-                    e.source === "reception"
-                      ? (e.staffReason ?? undefined)
-                      : undefined
-                  }
-                >
-                  {e.source === "reception"
-                    ? `${t("Reception")}${e.actorName ? ` · ${e.actorName}` : ""}`
-                    : t("QR")}
-                </td>
-                <td>
-                  {e.allowed ? (
-                    <span className="badge ok">{t("Allowed")}</span>
-                  ) : (
-                    <span className="badge danger">{t("Denied")}</span>
-                  )}
-                </td>
-                {/* How far from the gym the scan came from — the only way to
-                    review a disputed entry after the fact. */}
-                <td>
-                  {e.distanceM === null
-                    ? "—"
-                    : t("{{meters}} m", { meters: e.distanceM })}
-                </td>
-                <td>{reasonLabel(e.reason)}</td>
-              </tr>
-            ))}
-            {entries.length === 0 && !error && (
+        <div className="table-scroll">
+          <table>
+            <thead>
               <tr>
-                <td colSpan={7}>{t("No records.")}</td>
+                <th>{t("Time")}</th>
+                <th>{t("Device")}</th>
+                <th>{t("Member")}</th>
+                <th>{t("Source")}</th>
+                <th>{t("Result")}</th>
+                <th>{t("Distance")}</th>
+                <th>{t("Reason")}</th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {entries.map((e) => (
+                <tr key={e.id}>
+                  <td>{new Date(e.at).toLocaleString(locale)}</td>
+                  <td>{e.deviceName || "—"}</td>
+                  <td>
+                    {e.userId ? (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => setDrawerUserId(e.userId)}
+                      >
+                        {e.memberName ?? t("Unknown member")}
+                      </button>
+                    ) : (
+                      (e.memberName ?? "—")
+                    )}
+                  </td>
+                  <td
+                    title={
+                      e.source === "reception"
+                        ? (e.staffReason ?? undefined)
+                        : undefined
+                    }
+                  >
+                    {e.source === "reception"
+                      ? `${t("Reception")}${e.actorName ? ` · ${e.actorName}` : ""}`
+                      : t("QR")}
+                  </td>
+                  <td>
+                    {e.allowed ? (
+                      <span className="badge ok">{t("Allowed")}</span>
+                    ) : (
+                      <span className="badge danger">{t("Denied")}</span>
+                    )}
+                  </td>
+                  {/* How far from the gym the scan came from — the only way to
+                    review a disputed entry after the fact. */}
+                  <td>
+                    {e.distanceM === null
+                      ? "—"
+                      : t("{{meters}} m", { meters: e.distanceM })}
+                  </td>
+                  <td>{reasonLabel(e.reason)}</td>
+                </tr>
+              ))}
+              {entries.length === 0 && !error && (
+                <tr>
+                  <td colSpan={7}>{t("No records.")}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
         {nextCursor && (
           <button
             onClick={() => void loadMore()}

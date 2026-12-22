@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
@@ -200,7 +200,7 @@ test(
               name: "Concurrency Owner",
               firstName: "Concurrency",
               lastName: "Owner",
-              phone: "5300000001",
+              phone: `530${randomInt(1_000_000, 10_000_000)}`,
               dataProcessingAccepted: true,
               privacyAccepted: true,
             },

@@ -8,6 +8,9 @@ dist/
 *.log
 .DS_Store
 
+# Database archives made by docs/deployment/backup.md hold member data.
+backups/
+
 # Simulator device tokens (produced by fleet.mjs setup)
 agents/sim/devices.json
 agents/sim/devices-*.json
