@@ -98,6 +98,13 @@ function getR2Config(): R2Config {
   };
 }
 
+/** A request R2 never answers would otherwise block the member until restart. */
+const R2_TIMEOUTS = {
+  connectionTimeout: 5_000,
+  requestTimeout: 30_000,
+  throwOnRequestTimeout: true,
+};
+
 function getR2Client(config: R2Config, uploading = false): S3Client {
   const options = {
     region: "auto",
@@ -106,6 +113,7 @@ function getR2Client(config: R2Config, uploading = false): S3Client {
       accessKeyId: config.accessKeyId,
       secretAccessKey: config.secretAccessKey,
     },
+    requestHandler: R2_TIMEOUTS,
   };
   if (uploading) {
     // One PUT per intent makes an observed object sufficient to settle it.

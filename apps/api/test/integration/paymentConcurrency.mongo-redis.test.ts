@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
-import { ObjectId } from "mongodb";
+import { Collection, ObjectId } from "mongodb";
 import type { Subscription } from "@opengym/shared";
 import type { SaleSnapshot } from "../../src/features/subscriptions/subscriptions.js";
 
@@ -276,6 +276,46 @@ test(
             stored?.sale?.nextPaymentDue?.toISOString(),
             second.details.after,
           );
+
+          // The audited "before" is the value the update replaced, even when a
+          // write outside the member lock lands just ahead of it.
+          const unlocked = new Date("2026-12-01T00:00:00.000Z");
+          const originalUpdate = Collection.prototype.findOneAndUpdate;
+          let raced = false;
+          const mocked = t.mock.method(
+            Collection.prototype,
+            "findOneAndUpdate",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof originalUpdate>
+            ) {
+              if (
+                !raced &&
+                this.collectionName === "subscriptions" &&
+                id.equals(args[0]._id)
+              ) {
+                raced = true;
+                await subscriptionCollection().updateOne(
+                  { _id: id },
+                  { $set: { "sale.nextPaymentDue": unlocked } },
+                );
+              }
+              return originalUpdate.apply(this, args);
+            },
+          );
+          const last = "2026-12-10T00:00:00.000Z";
+          try {
+            await edit(last)();
+          } finally {
+            mocked.mock.restore();
+          }
+          assert.ok(raced);
+          const lastAudit = await db.collection("audit_logs").findOne({
+            action: "subscription-sale-updated",
+            targetId: userId.toHexString(),
+            "details.after": last,
+          });
+          assert.equal(lastAudit?.details.before, unlocked.toISOString());
         },
       );
 

@@ -34,6 +34,27 @@ export const ACCOUNT_OPERATION_STALE_MS = 5 * 60_000;
 /** Writers running in this process: never stale, however long they take. */
 const liveOperations = new Set<string>();
 
+/**
+ * Event registrations this process left behind because the write outcome was
+ * unknown, with the time the attempt ended. Startup clears all others.
+ */
+const abandonedEventWrites = new Map<string, number>();
+
+/**
+ * Matches accounts whose only event registrations, if any, are abandoned.
+ * Listing the stale tokens, not the live ones, keeps a registration added
+ * after this filter is built blocking.
+ */
+export const noActiveAccountEventWrite = () => {
+  const cutoff = Date.now() - ACCOUNT_OPERATION_STALE_MS;
+  const stale = [...abandonedEventWrites]
+    .filter(([, endedAt]) => endedAt < cutoff)
+    .map(([token]) => token);
+  return {
+    lifecycleEventWrites: { $not: { $elemMatch: { $nin: stale } } },
+  };
+};
+
 /** Matches accounts without a registered mutation that could still write. */
 export const noActiveAccountOperation = () => ({
   $or: [
@@ -96,11 +117,18 @@ export async function withAccountEventWrite<T>(
 ): Promise<T> {
   const users = userCollection();
   const token = eventId.toHexString();
-  const result = await users.updateOne(
-    { _id: id, erasureRequestId: { $exists: false } },
-    { $addToSet: { lifecycleEventWrites: token } },
-  );
-  if (!result.matchedCount) throw new AccountUnavailableError();
+  abandonedEventWrites.delete(token);
+  try {
+    const result = await users.updateOne(
+      { _id: id, erasureRequestId: { $exists: false } },
+      { $addToSet: { lifecycleEventWrites: token } },
+    );
+    if (!result.matchedCount) throw new AccountUnavailableError();
+  } catch (error) {
+    if (!(error instanceof AccountUnavailableError))
+      abandonedEventWrites.set(token, Date.now());
+    throw error;
+  }
   let retainRegistration = false;
   try {
     return await work();
@@ -108,11 +136,14 @@ export async function withAccountEventWrite<T>(
     retainRegistration = mongoWriteOutcomeUnknown(error);
     throw error;
   } finally {
+    // Dropped again once the registration is removed.
+    abandonedEventWrites.set(token, Date.now());
     if (!retainRegistration) {
       await users.updateOne(
         { _id: id },
         { $pull: { lifecycleEventWrites: token } },
       );
+      abandonedEventWrites.delete(token);
     }
   }
 }
@@ -174,12 +205,22 @@ export async function withAccountMutation<T>(
         throw error;
       } finally {
         entry.active = false;
-        await users.updateOne(
-          { _id: targetId, lifecycleOperation: token },
-          retainRegistration
-            ? { $set: { lifecycleOperationAt: new Date() } }
-            : { $unset: { lifecycleOperation: "", lifecycleOperationAt: "" } },
-        );
+        const registration = { _id: targetId, lifecycleOperation: token };
+        if (retainRegistration) {
+          // A failed refresh must not replace the original error: an outer
+          // mutation needs it to keep its own registration too.
+          await users
+            .updateOne(registration, {
+              $set: { lifecycleOperationAt: new Date() },
+            })
+            .catch((error: unknown) => {
+              console.error("account registration refresh failed:", error);
+            });
+        } else {
+          await users.updateOne(registration, {
+            $unset: { lifecycleOperation: "", lifecycleOperationAt: "" },
+          });
+        }
       }
     } finally {
       liveOperations.delete(token);

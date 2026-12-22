@@ -467,6 +467,11 @@ test(
         .toArray();
       assert.equal(logged.length, 1);
       assert.equal(logged[0]?.gymId, gymB.id);
+      // Defaults the consumer adds when it persists a queued QR scan.
+      assert.equal(logged[0]?.source, "qr");
+      assert.equal(logged[0]?.actorId, null);
+      assert.equal(logged[0]?.actorName, null);
+      assert.equal(logged[0]?.staffReason, null);
       const autoExit = await db.collection("entry_events").findOne({
         userId: traveller.id,
         gymId: gymB.id,

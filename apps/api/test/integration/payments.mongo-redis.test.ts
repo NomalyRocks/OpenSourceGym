@@ -1289,6 +1289,31 @@ test(
       );
 
       await t.test(
+        "account deletion keeps the catalog package name on payments",
+        async () => {
+          const user = new ObjectId();
+          const period = await sell(user, 10_000);
+          await subscriptionCollection().updateOne(
+            { _id: new ObjectId(period.id) },
+            {
+              $set: {
+                "sale.packageId": new ObjectId(),
+                "sale.packageName": "Catalog package",
+              },
+            },
+          );
+          const paid = await pay(period.id, 1_000);
+          assert.equal(paid.status, "recorded");
+          assert.equal(await anonymisePaymentsForUser(user.toHexString()), 1);
+          const row = await paymentCollection().findOne({
+            subscriptionId: new ObjectId(period.id),
+          });
+          assert.equal(row?.userId, null);
+          assert.equal(row?.packageName, "Catalog package");
+        },
+      );
+
+      await t.test(
         "debtors list overdue first, then due date, then balance",
         async () => {
           const debtGym = new ObjectId();

@@ -11,7 +11,7 @@ import {
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { Collection, ObjectId, type Filter } from "mongodb";
+import { Collection, MongoNetworkError, ObjectId, type Filter } from "mongodb";
 import sharp from "sharp";
 import type { ErrorRequestHandler } from "express";
 import type { ApiErrorResponse, DeletionRequest, Page } from "@opengym/shared";
@@ -88,6 +88,7 @@ test(
       { gateScanRouter },
       { sidedGateQrContent },
       { paymentsRouter },
+      { subscriptionUserLockKey },
     ] = await Promise.all([
       import("express"),
       import("../../src/auth/auth.js"),
@@ -111,6 +112,7 @@ test(
       import("../../src/features/gate/router.js"),
       import("../../src/features/gate/gateQr.js"),
       import("../../src/features/payments/router.js"),
+      import("../../src/features/subscriptions/subscriptions.js"),
     ]);
 
     const app = express();
@@ -1482,7 +1484,11 @@ test(
               auditPause.reached.promise,
               voiding.then(() => assert.fail("Void audit was not reached")),
             ]);
-            await redis.del(gateUserLifecycleLockKey(member.id));
+            // Drop both leases: only the registration may block the approval.
+            await redis.del([
+              gateUserLifecycleLockKey(member.id),
+              subscriptionUserLockKey(member.id),
+            ]);
             assert.equal((await approve(id)).body.code, "SUBSCRIPTION_BUSY");
           } finally {
             auditPause.release.resolve();
@@ -1803,6 +1809,145 @@ test(
           assert.equal(await mutate(), "done");
         },
       );
+
+      await t.test(
+        "an abandoned event registration stops blocking erasure",
+        async (sub) => {
+          const lifecycle = await import("../../src/core/accountLifecycle.js");
+          const member = await createUser();
+          const id = await seedRequest(member);
+          const write = (work: () => Promise<void>) =>
+            lifecycle.withAccountEventWrite(member.oid, new ObjectId(), work);
+          await assert.rejects(
+            write(() => Promise.reject(new MongoNetworkError("lost"))),
+            MongoNetworkError,
+          );
+          assert.equal((await approve(id)).body.code, "SUBSCRIPTION_BUSY");
+
+          const now = Date.now;
+          sub.mock.method(
+            Date,
+            "now",
+            () => now() + lifecycle.ACCOUNT_OPERATION_STALE_MS + 1000,
+          );
+          await write(async () => {
+            assert.equal((await approve(id)).body.code, "SUBSCRIPTION_BUSY");
+          });
+          assert.equal((await approve(id)).status, 200);
+        },
+      );
+
+      await t.test(
+        "a failed registration refresh keeps the original error and the outer registration",
+        async (sub) => {
+          const { withAccountMutation } =
+            await import("../../src/core/accountLifecycle.js");
+          const member = await createUser();
+          const staff = await createUser("staff");
+          const update = Collection.prototype.updateOne;
+          sub.mock.method(
+            Collection.prototype,
+            "updateOne",
+            async function (
+              this: Collection,
+              ...args: Parameters<typeof update>
+            ) {
+              const change = args[1] as {
+                $set?: { lifecycleOperationAt?: Date };
+              };
+              if (
+                staff.oid.equals(args[0]._id as ObjectId) &&
+                change.$set?.lifecycleOperationAt
+              )
+                throw new Error("Injected refresh failure");
+              return update.apply(this, args);
+            },
+          );
+          await assert.rejects(
+            withAccountMutation(member.id, () =>
+              withAccountMutation(staff.id, () =>
+                Promise.reject(new MongoNetworkError("lost")),
+              ),
+            ),
+            MongoNetworkError,
+          );
+          assert.ok(
+            (await users.findOne({ _id: member.oid }))?.lifecycleOperation,
+          );
+        },
+      );
+
+      await t.test(
+        "erasure clears a custom label whose period an interrupted cancellation removes",
+        async () => {
+          const member = await createUser();
+          const id = await seedRequest(member);
+          const label = "Private label";
+          const day = 86_400_000;
+          const { insertedId } = await db
+            .collection("subscriptions")
+            .insertOne({
+              userId: member.oid,
+              gymIds: [gymId],
+              startsAt: new Date(Date.now() + day),
+              endsAt: new Date(Date.now() + 2 * day),
+              sale: { packageId: null, packageName: label, priceMinor: 100 },
+              cancellation: {
+                actorId: owner.id,
+                auditRows: [{ gymId: gymId.toHexString(), id: new ObjectId() }],
+                shifts: [],
+              },
+            });
+          // Recorded before payments carried packageId, and never audited as custom.
+          const payment = await db.collection("payments").insertOne({
+            userId: member.id,
+            subscriptionId: insertedId,
+            requestId: randomUUID(),
+            packageName: label,
+            amountMinor: 100,
+            void: { at: new Date(), by: owner.id, reason: "Mistake" },
+          });
+          const recorded = await audit.insertOne({
+            action: "payment-recorded",
+            targetId: member.id,
+            details: {
+              subscriptionId: insertedId.toHexString(),
+              packageName: label,
+            },
+          });
+          assert.equal((await approve(id)).status, 200);
+          const row = await db
+            .collection("payments")
+            .findOne({ _id: payment.insertedId });
+          assert.equal(row?.userId, null);
+          assert.equal(row?.packageName, "Custom subscription");
+          assert.equal(
+            (await audit.findOne({ _id: recorded.insertedId }))?.details
+              .packageName,
+            "Custom subscription",
+          );
+        },
+      );
+
+      await t.test("a sale audit stores the canonical member id", async () => {
+        const member = await createUser();
+        const sold = await call(owner.cookie, "POST", "/admin/subscriptions", {
+          userId: member.id.toUpperCase(),
+          gymIds: [gymId.toHexString()],
+          requestId: randomUUID(),
+          custom: { days: 7, priceMinor: 100 },
+          expectedCurrency: "TRY",
+          expectedDuration: { unit: "day", value: 7 },
+        });
+        assert.equal(sold.status, 200);
+        assert.equal(
+          await audit.countDocuments({
+            action: "subscription-created",
+            targetId: member.id,
+          }),
+          1,
+        );
+      });
 
       await t.test(
         "scrubbing spans batches while retaining unrelated event order",

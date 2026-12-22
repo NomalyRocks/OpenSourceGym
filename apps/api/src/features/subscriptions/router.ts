@@ -221,7 +221,7 @@ subscriptionsRouter.post(
         await logAuditPerGym(
           req.user,
           "subscription-created",
-          body.userId,
+          targetId.toHexString(),
           {
             package: sale.packageName,
             packageId: sale.packageId?.toHexString() ?? null,

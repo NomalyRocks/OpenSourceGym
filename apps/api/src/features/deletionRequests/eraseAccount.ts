@@ -1,6 +1,7 @@
 import type { ObjectId } from "mongodb";
 import {
   erasedUsersKey,
+  noActiveAccountEventWrite,
   noActiveAccountOperation,
 } from "../../core/accountLifecycle.js";
 import {
@@ -86,6 +87,7 @@ export async function eraseAccount(
               $and: [
                 memberRole,
                 noActiveAccountOperation(),
+                noActiveAccountEventWrite(),
                 {
                   $or: [
                     { erasureRequestId: { $exists: false } },
@@ -93,7 +95,6 @@ export async function eraseAccount(
                   ],
                 },
               ],
-              "lifecycleEventWrites.0": { $exists: false },
             },
             { $set: { erasureRequestId: requestId } },
             { returnDocument: "after" },
@@ -167,6 +168,10 @@ export async function eraseAccount(
           }
 
           if (!(await sweepPhotos(userId))) return "photo-failed";
+          // Finishing a cancellation deletes its period, the only record that
+          // may still mark an old payment's label as custom.
+          await assertOwned();
+          await eraseCustomSaleLabels(targetId, userId);
           // The periods erased below carry the plan of an interrupted
           // cancellation, including the audit rows it still owes.
           await finishPendingSubscriptionChanges(targetId, assertOwned);
@@ -234,6 +239,52 @@ export async function eraseAccount(
   }
 }
 
+async function eraseCustomSaleLabels(
+  targetId: ObjectId,
+  userId: string,
+): Promise<void> {
+  // Retain anonymous financial records so cash reports continue to add up.
+  const customSales = await db.collection("subscriptions").distinct("_id", {
+    userId: targetId,
+    "sale.packageId": { $type: "null" },
+  });
+  const audit = db.collection("audit_logs");
+  const customSaleIds = new Set(customSales.map((id) => id.toString()));
+  const customAudits = await audit
+    .find({
+      targetId: userId,
+      action: "subscription-created",
+      $or: [
+        { "details.custom": true },
+        { "details.packageId": { $type: "null" } },
+      ],
+    })
+    .toArray();
+  for (const row of customAudits) {
+    if (typeof row.details?.subscriptionId === "string") {
+      customSaleIds.add(row.details.subscriptionId);
+    }
+  }
+  await anonymisePaymentsForUser(userId, db, [...customSaleIds]);
+  if (customAudits.length) {
+    await audit.updateMany(
+      { _id: { $in: customAudits.map((row) => row._id) } },
+      { $set: { "details.package": "Custom subscription" } },
+    );
+  }
+  await audit.updateMany(
+    {
+      targetId: userId,
+      action: "payment-recorded",
+      $or: [
+        { "details.subscriptionId": { $in: [...customSaleIds] } },
+        { "details.custom": true },
+      ],
+    },
+    { $set: { "details.packageName": "Custom subscription" } },
+  );
+}
+
 async function eraseRelatedData(
   targetId: ObjectId,
   userId: string,
@@ -282,46 +333,7 @@ async function eraseRelatedData(
   await events.updateMany({ actorId: userId }, { $set: { actorName: null } });
   await scrubQueuedEntryEvents(userId);
 
-  // Retain anonymous financial records so cash reports continue to add up.
-  const customSales = await db.collection("subscriptions").distinct("_id", {
-    userId: targetId,
-    "sale.packageId": { $type: "null" },
-  });
   const audit = db.collection("audit_logs");
-  const customSaleIds = new Set(customSales.map((id) => id.toString()));
-  const customAudits = await audit
-    .find({
-      targetId: userId,
-      action: "subscription-created",
-      $or: [
-        { "details.custom": true },
-        { "details.packageId": { $type: "null" } },
-      ],
-    })
-    .toArray();
-  for (const row of customAudits) {
-    if (typeof row.details?.subscriptionId === "string") {
-      customSaleIds.add(row.details.subscriptionId);
-    }
-  }
-  await anonymisePaymentsForUser(userId, db, [...customSaleIds]);
-  if (customAudits.length) {
-    await audit.updateMany(
-      { _id: { $in: customAudits.map((row) => row._id) } },
-      { $set: { "details.package": "Custom subscription" } },
-    );
-  }
-  await audit.updateMany(
-    {
-      targetId: userId,
-      action: "payment-recorded",
-      $or: [
-        { "details.subscriptionId": { $in: [...customSaleIds] } },
-        { "details.custom": true },
-      ],
-    },
-    { $set: { "details.packageName": "Custom subscription" } },
-  );
   await db.collection("subscriptions").deleteMany({ userId: targetId });
 
   await audit.updateMany({ actorId: userId }, { $set: { actorEmail: null } });
